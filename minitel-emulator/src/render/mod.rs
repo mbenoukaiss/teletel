@@ -35,6 +35,7 @@ impl Plugin for EmulatorPlugin {
                     terminal::advance_blink_phase,
                     terminal::render_terminal,
                     debug::update_debug_overlay,
+                    debug::update_keyboard_status,
                     setup::fit_layout_to_window,
                     crt::update_crt_screen_bounds,
                 )

@@ -48,6 +48,173 @@ pub enum PageMode {
     Scroll,
 }
 
+/// The modules a Minitel is made of. The Protocole routes the data flowing
+/// between them, and each one answers to a sender and a receiver code.
+///
+/// Documented on page 134.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+pub enum Module {
+    Screen,
+    Keyboard,
+    Modem,
+    Socket,
+    /// Only present on the models with a built-in phone dialer
+    Phone,
+}
+
+impl Module {
+    const ALL: [Module; 5] = [
+        Module::Screen,
+        Module::Keyboard,
+        Module::Modem,
+        Module::Socket,
+        Module::Phone,
+    ];
+
+    pub fn from_sender(code: u8) -> Option<Module> {
+        Module::ALL
+            .into_iter()
+            .find(|module| module.sender() == code)
+    }
+
+    pub fn from_receiver(code: u8) -> Option<Module> {
+        Module::ALL
+            .into_iter()
+            .find(|module| module.receiver() == code)
+    }
+
+    pub fn sender(&self) -> u8 {
+        module::SCREEN_SENDER + self.index() as u8
+    }
+
+    pub fn receiver(&self) -> u8 {
+        module::SCREEN_RECEIVER + self.index() as u8
+    }
+
+    /// Position of the module in a routing status byte, where b0 is the
+    /// screen, b1 the keyboard, b2 the modem, b3 the socket and b4 the phone
+    /// (p136)
+    fn index(&self) -> usize {
+        match self {
+            Module::Screen => 0,
+            Module::Keyboard => 1,
+            Module::Modem => 2,
+            Module::Socket => 3,
+            Module::Phone => 4,
+        }
+    }
+}
+
+/// Which module sends its data to which, and which modules are blocked.
+///
+/// A link goes from a sender to a receiver, and a command naming the same
+/// module on both sides blocks or unblocks it instead.
+///
+/// Documented on pages 80, 134 and 137.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+pub struct Routing {
+    /// One entry per receiver, holding a bit per sender it is linked to. The
+    /// bit a module has in its own entry says whether it is unblocked.
+    links: [u8; 5],
+}
+
+impl Routing {
+    /// Routing of the local state: what is typed reaches the socket and the
+    /// modem, which is looped back on itself and so echoes to the screen
+    /// (p80 and schéma 1.2)
+    pub fn standard_local() -> Routing {
+        Routing::with_links(&[
+            (Module::Modem, Module::Keyboard),
+            (Module::Screen, Module::Modem),
+            (Module::Socket, Module::Keyboard),
+            (Module::Screen, Module::Socket),
+        ])
+    }
+
+    /// Routing of the connected state, where the server is the one echoing
+    /// what is typed (p80 and schéma 1.3)
+    pub fn standard_connected() -> Routing {
+        Routing::with_links(&[
+            (Module::Modem, Module::Keyboard),
+            (Module::Screen, Module::Modem),
+            (Module::Socket, Module::Modem),
+            (Module::Modem, Module::Socket),
+        ])
+    }
+
+    fn with_links(links: &[(Module, Module)]) -> Routing {
+        //every module starts unblocked, which is its own bit in its entry
+        let mut routing = Routing {
+            links: [0; 5],
+        };
+
+        for module in Module::ALL {
+            routing.set_blocked(module, false);
+        }
+
+        for (to, from) in links {
+            routing.set_link(*to, *from, true);
+        }
+
+        routing
+    }
+
+    pub fn is_linked(&self, to: Module, from: Module) -> bool {
+        to != from && self.links[to.index()] & (1 << from.index()) != 0
+    }
+
+    pub fn is_blocked(&self, module: Module) -> bool {
+        self.links[module.index()] & (1 << module.index()) == 0
+    }
+
+    pub fn set_link(&mut self, to: Module, from: Module, linked: bool) {
+        if to == from {
+            return;
+        }
+
+        self.set_bit(to, from, linked);
+    }
+
+    pub fn set_blocked(&mut self, module: Module, blocked: bool) {
+        self.set_bit(module, module, !blocked);
+    }
+
+    fn set_bit(&mut self, to: Module, from: Module, set: bool) {
+        let mask = 1 << from.index();
+
+        if set {
+            self.links[to.index()] |= mask;
+        } else {
+            self.links[to.index()] &= !mask;
+        }
+    }
+
+    /// Status byte of everything routed towards that module, bit b6 always set
+    /// (p136)
+    pub fn receiver_status(&self, module: Module) -> u8 {
+        0b0100_0000 | self.links[module.index()]
+    }
+
+    /// Status byte of everything that module sends to, bit b6 always set (p136)
+    pub fn sender_status(&self, module: Module) -> u8 {
+        let mut status = 0b0100_0000;
+
+        for receiver in Module::ALL {
+            let set = if receiver == module {
+                !self.is_blocked(module)
+            } else {
+                self.is_linked(receiver, module)
+            };
+
+            if set {
+                status |= 1 << receiver.index();
+            }
+        }
+
+        status
+    }
+}
+
 trait ToCharacter {
     fn to_character(&self) -> Result<char, Error>;
 }
@@ -502,6 +669,12 @@ struct Protocol {
 impl Protocol {
     fn matches(&self, command: &[u8]) -> bool {
         self.received as usize == command.len() && &self.bytes[..command.len()] == command
+    }
+
+    /// The bytes of a command of that length, so the ones carrying a module
+    /// code can be read without listing every code
+    fn arguments(&self, length: u8) -> Option<&[u8]> {
+        (self.received == length).then(|| &self.bytes[..length as usize])
     }
 }
 
@@ -1576,6 +1749,10 @@ pub struct Context {
     /// Lowercase keyboard, uppercase when off (p143)
     pub keyboard_lowercase: bool,
 
+    /// Which module sends its data to which, in the standard local state
+    /// until the server or a command says otherwise (p80 and p134)
+    pub routing: Routing,
+
     pub grid: Grid,
     pub pending_attributes: PendingAttributes,
 
@@ -1623,6 +1800,8 @@ impl Context {
             keyboard_extended: false,
             keyboard_cursor_keys_c0: false,
             keyboard_lowercase: false,
+
+            routing: Routing::standard_local(),
 
             grid: Grid::new(40, 24),
             pending_attributes: PendingAttributes::default(),
@@ -1788,6 +1967,45 @@ impl Context {
                     if pro.matches(&[STATE_REQUEST, module::KEYBOARD_RECEIVER]) =>
                 {
                     self.answer_keyboard_status();
+                }
+                //a routing command naming the same module on both sides blocks
+                //or unblocks it instead of linking it (p135 and p136)
+                EscapedSequence::Protocol(pro)
+                    if matches!(pro.arguments(3), Some([ROUTING_ON | ROUTING_OFF, _, _])) =>
+                {
+                    let [command, receiver, sender] = pro.bytes;
+                    let enabled = command == ROUTING_ON;
+
+                    let (Some(to), Some(from)) = (
+                        Module::from_receiver(receiver),
+                        Module::from_sender(sender),
+                    ) else {
+                        err!(
+                            "Unknown module in a routing command, {receiver:#04X} and {sender:#04X}"
+                        );
+                    };
+
+                    if to == from {
+                        self.routing.set_blocked(to, !enabled);
+                    } else {
+                        self.routing.set_link(to, from, enabled);
+                    }
+
+                    //the acknowledgement is the new receiver status (p136)
+                    self.answer_routing_status(to, true);
+                }
+                EscapedSequence::Protocol(pro)
+                    if matches!(pro.arguments(2), Some([ROUTING_TO, _])) =>
+                {
+                    let code = pro.bytes[1];
+
+                    if let Some(module) = Module::from_receiver(code) {
+                        self.answer_routing_status(module, true);
+                    } else if let Some(module) = Module::from_sender(code) {
+                        self.answer_routing_status(module, false);
+                    } else {
+                        err!("Unknown module {code:#04X} in a routing status request");
+                    }
                 }
                 EscapedSequence::Protocol(pro)
                     if pro.matches(&[START, LOWERCASE]) || pro.matches(&[STOP, LOWERCASE]) =>
@@ -2106,6 +2324,21 @@ impl Context {
             module::KEYBOARD_RECEIVER,
             status,
         ]);
+    }
+
+    /// Answers a routing command or status request with the routing status of
+    /// the module, as a receiver or as a sender.
+    ///
+    /// Documented on page 136.
+    fn answer_routing_status(&mut self, module: Module, as_receiver: bool) {
+        let (code, status) = if as_receiver {
+            (module.receiver(), self.routing.receiver_status(module))
+        } else {
+            (module.sender(), self.routing.sender_status(module))
+        };
+
+        self.response
+            .extend_from_slice(&[ESC, PRO3, ROUTING_FROM, code, status]);
     }
 
     /// Switches between the 40 column videotex format and the 80 column mixed
@@ -3655,6 +3888,127 @@ mod tests {
 
         assert_eq!(parser.consume(b'A'), Ok(()));
         assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+    }
+
+    #[test]
+    fn test_local_echo_is_a_routing_command() {
+        //the local echo links the keyboard to the screen, PRO3 ON with the
+        //screen as the receiver and the keyboard as the sender (p135)
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+        assert!(!parser.ctx.routing.is_linked(Module::Screen, Module::Keyboard));
+
+        for byte in [
+            ESC,
+            PRO3,
+            ROUTING_ON,
+            module::SCREEN_RECEIVER,
+            module::KEYBOARD_SENDER,
+        ] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.routing.is_linked(Module::Screen, Module::Keyboard));
+
+        //the acknowledgement is the new receiver status of the screen (p136)
+        assert_eq!(
+            parser.take_response(),
+            vec![
+                ESC,
+                PRO3,
+                ROUTING_FROM,
+                module::SCREEN_RECEIVER,
+                0b0100_1111,
+            ]
+        );
+
+        for byte in [
+            ESC,
+            PRO3,
+            ROUTING_OFF,
+            module::SCREEN_RECEIVER,
+            module::KEYBOARD_SENDER,
+        ] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(!parser.ctx.routing.is_linked(Module::Screen, Module::Keyboard));
+        assert_eq!(
+            parser.take_response(),
+            vec![
+                ESC,
+                PRO3,
+                ROUTING_FROM,
+                module::SCREEN_RECEIVER,
+                0b0100_1101,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_module_named_twice_is_blocked() {
+        //same module on both sides blocks it rather than linking it (p135)
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+        assert!(!parser.ctx.routing.is_blocked(Module::Screen));
+
+        for byte in [
+            ESC,
+            PRO3,
+            ROUTING_OFF,
+            module::SCREEN_RECEIVER,
+            module::SCREEN_SENDER,
+        ] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.routing.is_blocked(Module::Screen));
+        //the status of a blocked module has its own bit cleared
+        assert_eq!(
+            parser.take_response(),
+            vec![
+                ESC,
+                PRO3,
+                ROUTING_FROM,
+                module::SCREEN_RECEIVER,
+                0b0100_1100,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_routing_status_requests() {
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        //the keyboard sends to the modem and to the socket in the local state
+        for byte in [ESC, PRO2, ROUTING_TO, module::KEYBOARD_SENDER] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(
+            parser.take_response(),
+            vec![
+                ESC,
+                PRO3,
+                ROUTING_FROM,
+                module::KEYBOARD_SENDER,
+                0b0100_1110,
+            ]
+        );
+
+        //and receives from nothing but itself, being unblocked
+        for byte in [ESC, PRO2, ROUTING_TO, module::KEYBOARD_RECEIVER] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(
+            parser.take_response(),
+            vec![
+                ESC,
+                PRO3,
+                ROUTING_FROM,
+                module::KEYBOARD_RECEIVER,
+                0b0100_0010,
+            ]
+        );
     }
 
     #[test]

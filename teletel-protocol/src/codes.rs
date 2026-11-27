@@ -253,6 +253,11 @@ pub mod proto {
     pub const ROUTING_ON: u8 = 0x61;
     pub const ROUTING_OFF: u8 = 0x60;
 
+    /// Routing status, asked with `PRO2 TO <code>` and answered with
+    /// `PRO3 FROM <code> <status>` (p136)
+    pub const ROUTING_TO: u8 = 0x62;
+    pub const ROUTING_FROM: u8 = 0x63;
+
     /// Acknowledgement broadcasting (p137)
     pub const NO_BROADCAST: u8 = 0x64;
     pub const BROADCAST: u8 = 0x65;

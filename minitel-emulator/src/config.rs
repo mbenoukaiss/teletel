@@ -11,7 +11,7 @@ pub const SCREEN_TOTAL_ROWS: u8 = SCREEN_ROWS + 1;
 /// both it and a usable screen.
 pub const GUIDE_PANEL_WIDTH: f32 = 200.0;
 /// Height the panel needs to show all of its sections without cutting any off
-pub const GUIDE_PANEL_HEIGHT: f32 = 520.0;
+pub const GUIDE_PANEL_HEIGHT: f32 = 580.0;
 pub const GUIDE_PANEL_MARGIN: f32 = 12.0;
 /// Smallest share of the window the screen keeps when space runs out
 const MIN_SCREEN_SHARE: f32 = 0.6;
@@ -32,7 +32,9 @@ impl Default for EmulatorConfig {
             SCREEN_TOTAL_ROWS as f32 * cell_size.y,
         );
         let padding = Vec2::new(48.0, 48.0);
-        let resolution = screen_size + padding + Vec2::new(GUIDE_PANEL_WIDTH, 0.0);
+        let mut resolution = screen_size + padding + Vec2::new(GUIDE_PANEL_WIDTH, 0.0);
+        //open on a window the panel fits in, otherwise it starts scaled down
+        resolution.y = resolution.y.max(GUIDE_PANEL_HEIGHT);
 
         Self {
             title: "Minitel Emulator".to_owned(),

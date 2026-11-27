@@ -23,6 +23,12 @@ impl TcpTransport {
         })
     }
 
+    /// Whether a server is on the other end. Without one the Minitel is in
+    /// its local state, where the modem is looped back on itself.
+    pub fn is_connected(&self) -> bool {
+        self.client.is_some()
+    }
+
     pub fn read_available(&mut self) -> io::Result<Option<Vec<u8>>> {
         if self.client.is_none() {
             match self.listener.accept() {

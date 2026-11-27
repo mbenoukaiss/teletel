@@ -154,14 +154,76 @@ pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>
 
 }
 
+/// The side panel is a fixed list of rows, which `panel_content_height`
+/// measures so the window can be sized to hold them all.
+const KEYBOARD_ENTRIES: &[(&str, &str)] = &[
+    ("F1", "Envoi"),
+    ("F2", "Retour"),
+    ("F3", "Repetition"),
+    ("F4", "Guide"),
+    ("F5", "Annulation"),
+    ("F6", "Sommaire"),
+    ("F7", "Suite"),
+    ("F8", "Connexion/Fin"),
+    ("F9", "Correction"),
+    ("Tab", "Suite"),
+    ("Shift+Tab", "Retour"),
+    ("Enter", "CR"),
+    ("Shift+Ent", "Envoi"),
+    ("Bksp", "Correction"),
+    ("Arrows", "Cursor *"),
+    ("Esc", "Escape *"),
+];
+
+const DEBUG_ENTRIES: &[(&str, &str, Option<DebugToggleLabel>)] = &[
+    ("Ctrl+G", "Grid", Some(DebugToggleLabel::Grid)),
+    ("Ctrl+C", "Cursor", Some(DebugToggleLabel::Cursor)),
+    ("Ctrl+M", "Mouse", Some(DebugToggleLabel::Mouse)),
+    ("Ctrl+F", "CRT filter", Some(DebugToggleLabel::Crt)),
+    ("Ctrl+K", "Colors", Some(DebugToggleLabel::Colors)),
+    ("Ctrl+B", "Baud rate", None),
+];
+
+const INFO_ROWS: [(&str, Option<DebugInfoField>, Option<DebugInfoField>); 5] = [
+    (
+        "Mouse",
+        Some(DebugInfoField::MouseColumn),
+        Some(DebugInfoField::MouseRow),
+    ),
+    (
+        "Cursor",
+        Some(DebugInfoField::CursorColumn),
+        Some(DebugInfoField::CursorRow),
+    ),
+    ("Baud", Some(DebugInfoField::BaudRate), None),
+    ("Kbd", Some(DebugInfoField::Keyboard), None),
+    ("Typing", Some(DebugInfoField::Link), None),
+];
+
+const TITLE_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = 16.0;
+const SECTION_GAP: f32 = 10.0;
+const LABEL_OFFSET: f32 = 70.0;
+
+/// Number of rows each section of the panel holds under its title, the
+/// keyboard one counting the note that closes it
+const SECTION_ROWS: [usize; 3] = [KEYBOARD_ENTRIES.len() + 1, DEBUG_ENTRIES.len(), INFO_ROWS.len()];
+
+/// Height the panel takes once filled, which is what it has to be given for
+/// nothing to be cut off
+pub(crate) fn panel_content_height() -> f32 {
+    let sections = SECTION_ROWS.len() as f32;
+    let rows: usize = SECTION_ROWS.iter().sum();
+
+    GUIDE_PANEL_MARGIN * 2.0
+        + sections * TITLE_HEIGHT
+        + (sections - 1.0) * SECTION_GAP
+        + rows as f32 * ROW_HEIGHT
+}
+
 /// Fills the side panel, which the panel camera draws with its top left corner
 /// at the origin so every position is a plain offset from it.
 fn spawn_panel(commands: &mut Commands) {
-    const TITLE_HEIGHT: f32 = 22.0;
-    const ROW_HEIGHT: f32 = 16.0;
-    const SECTION_GAP: f32 = 10.0;
-    const LABEL_OFFSET: f32 = 70.0;
-
     let title_style = (
         TextFont {
             font_size: 14.0,
@@ -194,25 +256,7 @@ fn spawn_panel(commands: &mut Commands) {
     title(commands, "Keyboard", y);
     y -= TITLE_HEIGHT;
 
-    let keyboard_entries: &[(&str, &str)] = &[
-        ("F1", "Envoi"),
-        ("F2", "Retour"),
-        ("F3", "Repetition"),
-        ("F4", "Guide"),
-        ("F5", "Annulation"),
-        ("F6", "Sommaire"),
-        ("F7", "Suite"),
-        ("F8", "Connexion/Fin"),
-        ("F9", "Correction"),
-        ("Tab", "Suite"),
-        ("Shift+Tab", "Retour"),
-        ("Enter", "CR"),
-        ("Shift+Ent", "Envoi"),
-        ("Bksp", "Correction"),
-        ("Arrows", "Cursor *"),
-        ("Esc", "Escape *"),
-        ("*", "extended kbd"),
-    ];
+    let keyboard_entries = KEYBOARD_ENTRIES;
 
     for (key, label) in keyboard_entries {
         commands.spawn((
@@ -232,18 +276,22 @@ fn spawn_panel(commands: &mut Commands) {
         y -= ROW_HEIGHT;
     }
 
+    //the cursor and Esc keys stay silent until the server extends the
+    //keyboard, which the Information section reports (p110 and p141)
+    commands.spawn((
+        Text2d::new("* extended keyboard".to_owned()),
+        key_style.clone(),
+        Anchor::TOP_LEFT,
+        Transform::from_translation(Vec3::new(left, y, FOREGROUND_Z)),
+        RenderLayers::layer(PANEL_LAYER),
+    ));
+    y -= ROW_HEIGHT;
+
     y -= SECTION_GAP;
     title(commands, "Debug", y);
     y -= TITLE_HEIGHT;
 
-    let debug_entries: &[(&str, &str, Option<DebugToggleLabel>)] = &[
-        ("Ctrl+G", "Grid", Some(DebugToggleLabel::Grid)),
-        ("Ctrl+C", "Cursor", Some(DebugToggleLabel::Cursor)),
-        ("Ctrl+M", "Mouse", Some(DebugToggleLabel::Mouse)),
-        ("Ctrl+F", "CRT filter", Some(DebugToggleLabel::Crt)),
-        ("Ctrl+K", "Colors", Some(DebugToggleLabel::Colors)),
-        ("Ctrl+B", "Baud rate", None),
-    ];
+    let debug_entries = DEBUG_ENTRIES;
 
     let enabled_color = TextColor(Color::srgb(0.8, 0.8, 0.8));
 
@@ -282,19 +330,7 @@ fn spawn_panel(commands: &mut Commands) {
     let value_offset = 60.0;
     let second_value_offset = 100.0;
 
-    let rows: [(&str, Option<DebugInfoField>, Option<DebugInfoField>); 3] = [
-        (
-            "Mouse",
-            Some(DebugInfoField::MouseColumn),
-            Some(DebugInfoField::MouseRow),
-        ),
-        (
-            "Cursor",
-            Some(DebugInfoField::CursorColumn),
-            Some(DebugInfoField::CursorRow),
-        ),
-        ("Baud", Some(DebugInfoField::BaudRate), None),
-    ];
+    let rows = INFO_ROWS;
 
     for (label, first, second) in rows {
         commands.spawn((
@@ -324,6 +360,8 @@ fn spawn_panel(commands: &mut Commands) {
                 DebugInfoField::CursorColumn => entity.insert(DebugCursorCol),
                 DebugInfoField::CursorRow => entity.insert(DebugCursorRow),
                 DebugInfoField::BaudRate => entity.insert(DebugBaudText),
+                DebugInfoField::Keyboard => entity.insert(DebugKeyboardText),
+                DebugInfoField::Link => entity.insert(DebugLinkText),
             };
         }
 
@@ -338,6 +376,8 @@ enum DebugInfoField {
     CursorColumn,
     CursorRow,
     BaudRate,
+    Keyboard,
+    Link,
 }
 
 /// Keeps the screen as large as it can be in the window while the panel holds
@@ -394,5 +434,27 @@ pub(super) fn fit_layout_to_window(
         let visible = Vec2::new(panel_width, logical.y) / panel_scale.max(f32::EPSILON);
         transform.translation.x = visible.x / 2.0;
         transform.translation.y = -visible.y / 2.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GUIDE_PANEL_HEIGHT;
+
+    #[test]
+    fn the_panel_is_given_the_height_its_rows_need() {
+        //below its own height the panel is drawn smaller, above it the window
+        //opens with empty space nothing can use
+        let needed = panel_content_height();
+
+        assert!(
+            GUIDE_PANEL_HEIGHT >= needed,
+            "the panel needs {needed} and is given {GUIDE_PANEL_HEIGHT}"
+        );
+        assert!(
+            GUIDE_PANEL_HEIGHT - needed < ROW_HEIGHT * 2.0,
+            "the panel is given {GUIDE_PANEL_HEIGHT} but only needs {needed}"
+        );
     }
 }

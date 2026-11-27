@@ -2,7 +2,7 @@ use crate::config::{EmulatorConfig, SCREEN_COLUMNS, SCREEN_ROWS, SCREEN_TOTAL_RO
 use crate::glyphs::GlyphCache;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
-use teletel_protocol::parser::{CharacterSet, Context};
+use teletel_protocol::parser::{CharacterSet, Context, Module};
 
 use super::beep::BeepSound;
 use super::debug::DebugState;
@@ -71,7 +71,7 @@ pub(super) fn capture_keyboard_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard_inputs: MessageReader<KeyboardInput>,
     mut transport: ResMut<TransportResource>,
-    terminal: Res<TerminalState>,
+    mut terminal: ResMut<TerminalState>,
 ) {
     // when ctrl is held, debug shortcuts are active, don't send keys to terminal
     let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
@@ -81,6 +81,22 @@ pub(super) fn capture_keyboard_input(
 
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let ctx = terminal.parser.ctx();
+
+    //a blocked keyboard answers nothing at all (p135)
+    if ctx.routing.is_blocked(Module::Keyboard) {
+        keyboard_inputs.clear();
+        return;
+    }
+
+    let to_modem = ctx.routing.is_linked(Module::Modem, Module::Keyboard);
+    //with no server on the other end the Minitel is in its local state, where
+    //the modem is looped back on itself and so echoes to the screen (p80)
+    let echo = ctx.routing.is_linked(Module::Screen, Module::Keyboard)
+        || (to_modem && !transport.is_connected());
+
+    let keyboard_extended = ctx.keyboard_extended;
+    let keyboard_cursor_keys_c0 = ctx.keyboard_cursor_keys_c0;
+    let keyboard_lowercase = ctx.keyboard_lowercase;
 
     let mut bytes = Vec::new();
 
@@ -105,11 +121,9 @@ pub(super) fn capture_keyboard_input(
         //the cursor and editing keys, and the C0 codes of the Esc key, are only
         //available once the keyboard has been extended; the cursor keys then
         //send CSI sequences, or C0 codes in the matching mode (p110 and p111)
-        if let Some(mapped) = map_editing_key(
-            event.key_code,
-            ctx.keyboard_extended,
-            ctx.keyboard_cursor_keys_c0,
-        ) {
+        if let Some(mapped) =
+            map_editing_key(event.key_code, keyboard_extended, keyboard_cursor_keys_c0)
+        {
             bytes.extend_from_slice(mapped);
             continue;
         }
@@ -118,7 +132,7 @@ pub(super) fn capture_keyboard_input(
             //the alphabetic keys send uppercase letters until the lowercase
             //mode is programmed (p110 and p143)
             bytes.extend(text.chars().filter_map(|character| {
-                let character = if ctx.keyboard_lowercase {
+                let character = if keyboard_lowercase {
                     character
                 } else {
                     character.to_ascii_uppercase()
@@ -129,10 +143,19 @@ pub(super) fn capture_keyboard_input(
         }
     }
 
-    if !bytes.is_empty() {
+    if bytes.is_empty() {
+        return;
+    }
+
+    if to_modem {
         if let Err(err) = transport.write_all(&bytes) {
             error!("failed to write keyboard bytes to PTY: {err}");
         }
+    }
+
+    if echo {
+        //through the same queue as the modem so the baud rate applies
+        terminal.pending_bytes.extend(bytes);
     }
 }
 

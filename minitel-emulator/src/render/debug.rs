@@ -3,7 +3,8 @@ use bevy::prelude::*;
 
 use super::crt::CrtMaterial;
 use super::palette::cell_position;
-use super::TerminalState;
+use super::{TerminalState, TransportResource};
+use teletel_protocol::parser::Module;
 
 // --- Types ---
 
@@ -96,6 +97,12 @@ pub(super) struct DebugCursorCol;
 #[derive(Component)]
 pub(super) struct DebugCursorRow;
 
+#[derive(Component)]
+pub(super) struct DebugKeyboardText;
+
+#[derive(Component)]
+pub(super) struct DebugLinkText;
+
 // --- Systems ---
 
 pub(super) fn handle_debug_shortcuts(
@@ -155,6 +162,49 @@ pub(super) fn handle_debug_shortcuts(
         };
 
         *color = TextColor(if active { enabled_color } else { disabled_color });
+    }
+}
+
+/// Shows the working modes the server has programmed into the keyboard, and
+/// where what is typed goes, since both decide what the keys do.
+pub(super) fn update_keyboard_status(
+    terminal: Res<TerminalState>,
+    transport: Res<TransportResource>,
+    mut keyboard: Query<&mut Text2d, (With<DebugKeyboardText>, Without<DebugLinkText>)>,
+    mut link: Query<&mut Text2d, (With<DebugLinkText>, Without<DebugKeyboardText>)>,
+) {
+    let ctx = terminal.parser.ctx();
+
+    if let Ok(mut text) = keyboard.single_mut() {
+        let modes = [
+            ("ETEN", ctx.keyboard_extended),
+            ("C0", ctx.keyboard_cursor_keys_c0),
+            ("min", ctx.keyboard_lowercase),
+        ];
+
+        let active: Vec<&str> = modes
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| *name)
+            .collect();
+
+        **text = if active.is_empty() {
+            "standard".to_owned()
+        } else {
+            active.join(" ")
+        };
+    }
+
+    if let Ok(mut text) = link.single_mut() {
+        //without a server the modem is looped back, which echoes locally
+        let echo = ctx.routing.is_linked(Module::Screen, Module::Keyboard)
+            || !transport.is_connected();
+
+        **text = match (transport.is_connected(), echo) {
+            (true, true) => "server, echo".to_owned(),
+            (true, false) => "server".to_owned(),
+            (false, _) => "local, echo".to_owned(),
+        };
     }
 }
 
