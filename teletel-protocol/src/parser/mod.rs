@@ -1573,12 +1573,15 @@ impl Grid {
             .for_each(|cell| *cell = Cell::delimiter(BLACK));
     }
 
-    fn scroll(&mut self, count: i8) {
+    /// Moves the page by that many rows, down the screen for a negative count
+    /// and up for a positive one, filling what it leaves behind with blanks.
+    fn scroll(&mut self, count: i16) {
         if count == 0 {
             return;
         }
 
-        let cells_to_scroll = count.unsigned_abs() as usize * self.width;
+        //scrolling by more rows than the page holds only empties it
+        let cells_to_scroll = (count.unsigned_abs() as usize * self.width).min(self.data.len());
 
         if count > 0 {
             self.data.splice(0..cells_to_scroll, vec![]);
@@ -2166,7 +2169,7 @@ impl Context {
                 new_y - self.screen_height as i16
             } else {
                 0
-            } as i8;
+            };
 
             self.grid.scroll(to_scroll);
             self.cursor_y = new_y.clamp(1, self.screen_height as i16) as u8;
@@ -2204,18 +2207,21 @@ impl Context {
         let new_y = self.cursor_y as i16 + y as i16;
 
         if self.page_mode == PageMode::Scroll {
+            //going above the first row pushes the page down, going below the
+            //last one pushes it up (p34)
             let scroll_amount = if new_y < 1 {
-                -new_y + 1
+                new_y - 1
             } else if new_y > self.screen_height as i16 {
                 new_y - self.screen_height as i16
             } else {
                 0
             };
 
-            self.grid.scroll(scroll_amount as i8);
+            self.grid.scroll(scroll_amount);
             self.cursor_y = new_y.clamp(1, self.screen_height as i16) as u8;
         } else {
-            self.cursor_y = new_y.rem_euclid(self.screen_height as i16) as u8;
+            //rows are numbered from 1, row 0 is only reachable through US
+            self.cursor_y = (new_y - 1).rem_euclid(self.screen_height as i16) as u8 + 1;
         }
 
         self.attributes.reset_zone_attributes();
@@ -3887,6 +3893,84 @@ mod tests {
         }
 
         assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+    }
+
+    #[test]
+    fn test_page_mode_wraps_between_the_first_and_the_last_row() {
+        //in page mode the cursor rolls over inside the 24 rows of the page,
+        //row 0 is only reachable through US (p34 and p97)
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+        assert_eq!(parser.ctx.cursor_y, 1);
+
+        assert_eq!(parser.consume(VT), Ok(()));
+        assert_eq!(parser.ctx.cursor_y, 24);
+
+        assert_eq!(parser.consume(LF), Ok(()));
+        assert_eq!(parser.ctx.cursor_y, 1);
+    }
+
+    #[test]
+    fn test_scroll_mode_pushes_the_page_up_at_the_bottom() {
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        for byte in [ESC, PRO2, START, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.take_response().is_empty(), false);
+        assert_eq!(parser.consume(b'A'), Ok(()));
+
+        //down to the last row, then once more so the page moves up a row
+        for _ in 0..24 {
+            assert_eq!(parser.consume(LF), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_y, 24);
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, ' ');
+
+        //the service row is not part of the page and does not move (p33)
+        assert_eq!(parser.ctx.grid.cell(1, 0).content, ' ');
+    }
+
+    #[test]
+    fn test_scroll_mode_pushes_the_page_down_at_the_top() {
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        for byte in [ESC, PRO2, START, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+
+        //back to the first row, then once more above it
+        assert_eq!(parser.consume(CR), Ok(()));
+        assert_eq!(parser.consume(VT), Ok(()));
+
+        assert_eq!(parser.ctx.cursor_y, 1);
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, ' ');
+        assert_eq!(parser.ctx.grid.cell(1, 2).content, 'A');
+    }
+
+    #[test]
+    fn test_csi_moves_neither_wrap_nor_scroll() {
+        //"le deplacement du curseur par des commandes CSI est limite a 24 en
+        //vertical [...] il n'y a pas de debordement d'une rangee sur l'autre
+        //ni effet de rouleau par ces sequences" (p96)
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        for byte in [ESC, PRO2, START, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+
+        for byte in [ESC, CSI, 0x34, 0x30, 0x42] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_y, 24);
         assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
     }
 
