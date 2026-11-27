@@ -112,19 +112,35 @@ Any program using `TcpTerminal::emulator()` will connect to it automatically.
 cargo run -p minitel-emulator
 ```
 
-On macOS the system takes the icon of an application from its bundle, so a
-packaged build is the one that shows it in the Dock:
+macOS names a loose executable after its file and ignores the icon a window
+carries, so `cargo run` shows it as `minitel-emulator` with the default icon.
+Both come from the application bundle, which the script builds in a few
+seconds:
 
 ```bash
-./scripts/bundle-macos.sh
+./scripts/bundle-macos.sh            # debug build
+./scripts/bundle-macos.sh --release  # optimised build
 open "target/Minitel Emulator.app"
 ```
 
 Once the emulator is running, run an example in another terminal:
 ```bash
+cargo run -p example-showcase     # every component, page by page
 cargo run -p example-hello
 cargo run -p example-load-vdt
 cargo run -p example-semigraphic
+cargo run -p example-conformance
+```
+
+`example-showcase` is the one to reach for to see what the library draws: it
+walks through the character sets, the attributes, the drawing components, the
+mosaics, the downloaded characters and the editing codes, one page per screen.
+Suite and Retour turn the pages, Sommaire comes back to the index and
+Connexion/Fin leaves. Its test renders every page through the parser and prints
+it, so the layout can be checked without a terminal at all:
+
+```bash
+cargo test -p example-showcase -- --nocapture
 ```
 
 ### Keyboard mapping

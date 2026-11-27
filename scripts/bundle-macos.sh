@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Packages the emulator as a macOS application, which is the only way the
-# system shows an icon for it: macOS ignores the icon a window carries and
-# takes the one of the bundle.
+# Packages the emulator as a macOS application. macOS ignores the icon a
+# window carries and names a loose executable after its file, so the bundle is
+# the only way to get the icon and the name right.
 #
-#     ./scripts/bundle-macos.sh
+#     ./scripts/bundle-macos.sh            # debug build, a few seconds
+#     ./scripts/bundle-macos.sh --release  # optimised build
 #     open "target/Minitel Emulator.app"
 set -euo pipefail
 
@@ -11,12 +12,21 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 app="$root/target/Minitel Emulator.app"
 iconset="$root/minitel-emulator/assets/icon.iconset"
 
-cargo build --release -p minitel-emulator --manifest-path "$root/Cargo.toml"
+profile="debug"
+if [ "${1:-}" = "--release" ]; then
+    profile="release"
+fi
+
+if [ "$profile" = "release" ]; then
+    cargo build --release -p minitel-emulator --manifest-path "$root/Cargo.toml"
+else
+    cargo build -p minitel-emulator --manifest-path "$root/Cargo.toml"
+fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-cp "$root/target/release/minitel-emulator" "$app/Contents/MacOS/"
+cp "$root/target/$profile/minitel-emulator" "$app/Contents/MacOS/"
 cp -R "$root/minitel-emulator/assets" "$app/Contents/MacOS/assets"
 iconutil --convert icns --output "$app/Contents/Resources/icon.icns" "$iconset"
 
@@ -46,3 +56,4 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "built $app"
+echo 'run it with: open "target/Minitel Emulator.app"'
