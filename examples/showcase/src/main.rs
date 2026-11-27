@@ -32,6 +32,9 @@ const PAGES: [(&str, fn(&mut dyn WriteableTerminal) -> Result<(), TeletelError>)
 /// The only page that echoes what is typed, the others would be scribbled on
 const EDITING_PAGE: usize = PAGES.len() - 1;
 
+/// The page carrying the masked zone
+const ATTRIBUTES_PAGE: usize = 2;
+
 const COLORS: [(Color, &str); 8] = [
     (Color::Black, "Black"),
     (Color::Blue, "Blue"),
@@ -112,10 +115,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut page = 0usize;
-    let mut masked = false;
+    //a Minitel powers up with masking validated, so a masked zone starts
+    //hidden and the full screen command is what reveals it (p87 and p89)
+    let mut masked = true;
 
     loop {
-        show(&mut term, page)?;
+        show(&mut term, page, masked)?;
 
         let key = read_key(&mut term)?;
 
@@ -127,7 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             page = 0;
         } else if key == keyboard::CONNEXION_FIN {
             break;
-        } else if key == keyboard::REPETITION {
+        } else if reveals(&key, page) {
             masked = !masked;
 
             send!(&mut term, [if masked {
@@ -144,7 +149,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        masked = false;
+        masked = true;
     }
 
     send!(&mut term, [ScreenMasking::Off, CursorOff, Clear])?;
@@ -153,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Draws the frame every page shares, then the page itself
-fn show(term: &mut dyn WriteableTerminal, page: usize) -> Result<(), TeletelError> {
+fn show(term: &mut dyn WriteableTerminal, page: usize, masked: bool) -> Result<(), TeletelError> {
     let (title, draw) = PAGES[page];
 
     //the service row sits above the page: it never scrolls and FF does not
@@ -170,7 +175,11 @@ fn show(term: &mut dyn WriteableTerminal, page: usize) -> Result<(), TeletelErro
     header.push_str(&indicator);
 
     send!(term, [
-        ScreenMasking::Off,
+        if masked {
+            ScreenMasking::On
+        } else {
+            ScreenMasking::Off
+        },
         CursorOff,
         Clear,
         SetCursor(1, 0),
@@ -183,6 +192,13 @@ fn show(term: &mut dyn WriteableTerminal, page: usize) -> Result<(), TeletelErro
         SetCursor(1, 24),
         Inverted(" Suite / Retour  Sommaire  Fin  "),
     ])
+}
+
+/// Whether the key asks for the masked zone of the attributes page to be
+/// hidden or revealed. `R` does the same as Repetition because macOS keeps
+/// most of the function keys for itself.
+fn reveals(key: &[u8], page: usize) -> bool {
+    page == ATTRIBUTES_PAGE && (key == keyboard::REPETITION || key == b"r" || key == b"R")
 }
 
 /// Sends back what was typed, which is what puts it on the screen, and gives
@@ -313,7 +329,7 @@ fn attributes(term: &mut dyn WriteableTerminal) -> Result<(), TeletelError> {
         SetCursor(11, 17),
         Mask(" 42 is the one"),
         SetCursor(2, 19),
-        Foreground(Color::Cyan, "Repetition hides and shows it"),
+        Foreground(Color::Cyan, "Repetition, or R, reveals it"),
     ])
 }
 
@@ -516,6 +532,37 @@ mod tests {
     use teletel::parser::CharacterSet;
     use teletel::terminal::{Buffer, Contextualized};
 
+    #[test]
+    fn the_masked_zone_is_hidden_until_the_reveal_key() {
+        //the answer of the attributes page carries the masking attribute, and
+        //the screen starts with masking validated, so it is not shown
+        let mut buffer = Buffer::new();
+        show(&mut buffer, ATTRIBUTES_PAGE, true).unwrap();
+
+        assert!(buffer.ctx().screen_mask, "the screen was not masked");
+        assert!(
+            buffer.ctx().grid.cell(13, 17).attributes.mask,
+            "the answer did not carry the masking attribute"
+        );
+
+        let mut buffer = Buffer::new();
+        show(&mut buffer, ATTRIBUTES_PAGE, false).unwrap();
+
+        assert!(!buffer.ctx().screen_mask, "the screen stayed masked");
+        assert!(buffer.ctx().grid.cell(13, 17).attributes.mask);
+    }
+
+    #[test]
+    fn the_reveal_key_belongs_to_the_attributes_page() {
+        assert!(reveals(&keyboard::REPETITION, ATTRIBUTES_PAGE));
+        assert!(reveals(b"r", ATTRIBUTES_PAGE));
+        assert!(reveals(b"R", ATTRIBUTES_PAGE));
+
+        //elsewhere the letter is just a letter
+        assert!(!reveals(b"r", EDITING_PAGE));
+        assert!(!reveals(b"x", ATTRIBUTES_PAGE));
+    }
+
     /// Draws every page into a screen of its own and prints it, which is what
     /// the terminal would show without needing one
     #[test]
@@ -523,7 +570,7 @@ mod tests {
         for (page, (title, _)) in PAGES.iter().enumerate() {
             let mut buffer = Buffer::new();
 
-            show(&mut buffer, page).unwrap_or_else(|err| panic!("page {title}: {err}"));
+            show(&mut buffer, page, true).unwrap_or_else(|err| panic!("page {title}: {err}"));
 
             println!("--- {title} ---");
             for row in 0..=24 {
