@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bevy::winit::WinitWindows;
+use bevy::winit::WINIT_WINDOWS;
 use winit::window::Icon;
 
 /// Drawn by `scripts/make-icon.py`, which also writes the iconset the macOS
@@ -8,7 +8,7 @@ const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Gives the window its icon. macOS takes the icon of an application from its
 /// bundle rather than from the window, so it ignores this.
-pub fn set_window_icon(windows: NonSend<'_, WinitWindows>) {
+pub fn set_window_icon() {
     let image = match image::load_from_memory(ICON) {
         Ok(image) => image.into_rgba8(),
         Err(error) => {
@@ -26,7 +26,10 @@ pub fn set_window_icon(windows: NonSend<'_, WinitWindows>) {
         }
     };
 
-    for window in windows.windows.values() {
-        window.set_window_icon(Some(icon.clone()));
-    }
+    //bevy keeps the winit windows in a thread local rather than in the world
+    WINIT_WINDOWS.with_borrow(|windows| {
+        for window in windows.windows.values() {
+            window.set_window_icon(Some(icon.clone()));
+        }
+    });
 }

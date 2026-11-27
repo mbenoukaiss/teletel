@@ -112,6 +112,14 @@ Any program using `TcpTerminal::emulator()` will connect to it automatically.
 cargo run -p minitel-emulator
 ```
 
+On macOS the system takes the icon of an application from its bundle, so a
+packaged build is the one that shows it in the Dock:
+
+```bash
+./scripts/bundle-macos.sh
+open "target/Minitel Emulator.app"
+```
+
 Once the emulator is running, run an example in another terminal:
 ```bash
 cargo run -p example-hello
@@ -153,6 +161,19 @@ term.set_keyboard_mode(KeyboardMode::CursorKeysC0, true)?; // BS/HT/LF/VT instea
 term.set_working_mode(WorkingMode::Lowercase, true)?;    // lowercase letters
 ```
 
+What is typed goes where the routing sends it, which is the modem, so nothing
+appears on screen until the server echoes it back. With no program connected
+the emulator is in the local state, where the modem is looped back on itself
+and the keys show up directly. A connected server that does not echo can ask
+for the local echo itself:
+
+```rust
+term.set_routing(Module::Keyboard, Module::Screen, true)?;
+```
+
+The Information section of the side panel reports both: which keyboard modes
+are on, and where what is typed currently goes.
+
 ### Debug tools
 
 Hold Ctrl and press a key to toggle debug overlays:
@@ -166,8 +187,8 @@ Hold Ctrl and press a key to toggle debug overlays:
 | Ctrl+F   | Toggle the CRT filter                                       |
 | Ctrl+K   | Switch between the grey levels of a real Minitel and colors |
 
-The bottom-right corner shows current mouse position, cursor position, and baud
-rate setting.
+The Information section of the side panel shows the mouse and cursor
+positions, the baud rate, the keyboard modes and where what is typed goes.
 
 ## Features
 

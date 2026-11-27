@@ -3,6 +3,9 @@ use std::time::Duration;
 use crate::terminal::{BaudRate, ReadableTerminal, WriteableTerminal};
 use crate::Error;
 use teletel_protocol::codes::*;
+/// The modules a Minitel is made of, which the routing commands name by their
+/// sender and receiver codes
+pub use teletel_protocol::parser::Module;
 
 macro_rules! count_args {
     ($item:pat) => { 1 };
@@ -29,42 +32,6 @@ macro_rules! expect_sequence {
 pub enum PageMode {
     Page,
     Scroll,
-}
-
-/// The modules a Minitel is made of. Each one has a sender and a receiver code
-/// used by the routing commands.
-///
-/// Documented on page 134.
-#[derive(Eq, PartialEq, Copy, Clone, Debug)]
-pub enum Module {
-    Screen,
-    Keyboard,
-    Modem,
-    Socket,
-    /// Only present on the Minitel models with a built-in phone dialer
-    Phone,
-}
-
-impl Module {
-    pub fn sender(&self) -> u8 {
-        match self {
-            Module::Screen => module::SCREEN_SENDER,
-            Module::Keyboard => module::KEYBOARD_SENDER,
-            Module::Modem => module::MODEM_SENDER,
-            Module::Socket => module::SOCKET_SENDER,
-            Module::Phone => module::PHONE_SENDER,
-        }
-    }
-
-    pub fn receiver(&self) -> u8 {
-        match self {
-            Module::Screen => module::SCREEN_RECEIVER,
-            Module::Keyboard => module::KEYBOARD_RECEIVER,
-            Module::Modem => module::MODEM_RECEIVER,
-            Module::Socket => module::SOCKET_RECEIVER,
-            Module::Phone => module::PHONE_RECEIVER,
-        }
-    }
 }
 
 /// Working modes of the modules, switched on and off with

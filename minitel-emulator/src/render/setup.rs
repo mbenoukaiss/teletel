@@ -154,8 +154,8 @@ pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>
 
 }
 
-/// The side panel is a fixed list of rows, which `panel_content_height`
-/// measures so the window can be sized to hold them all.
+/// The side panel is a fixed list of rows, whose total height a test checks
+/// against the room `GUIDE_PANEL_HEIGHT` gives them.
 const KEYBOARD_ENTRIES: &[(&str, &str)] = &[
     ("F1", "Envoi"),
     ("F2", "Retour"),
@@ -204,22 +204,6 @@ const TITLE_HEIGHT: f32 = 22.0;
 const ROW_HEIGHT: f32 = 16.0;
 const SECTION_GAP: f32 = 10.0;
 const LABEL_OFFSET: f32 = 70.0;
-
-/// Number of rows each section of the panel holds under its title, the
-/// keyboard one counting the note that closes it
-const SECTION_ROWS: [usize; 3] = [KEYBOARD_ENTRIES.len() + 1, DEBUG_ENTRIES.len(), INFO_ROWS.len()];
-
-/// Height the panel takes once filled, which is what it has to be given for
-/// nothing to be cut off
-pub(crate) fn panel_content_height() -> f32 {
-    let sections = SECTION_ROWS.len() as f32;
-    let rows: usize = SECTION_ROWS.iter().sum();
-
-    GUIDE_PANEL_MARGIN * 2.0
-        + sections * TITLE_HEIGHT
-        + (sections - 1.0) * SECTION_GAP
-        + rows as f32 * ROW_HEIGHT
-}
 
 /// Fills the side panel, which the panel camera draws with its top left corner
 /// at the origin so every position is a plain offset from it.
@@ -441,6 +425,26 @@ pub(super) fn fit_layout_to_window(
 mod tests {
     use super::*;
     use crate::config::GUIDE_PANEL_HEIGHT;
+
+    /// Number of rows each section of the panel holds under its title, the
+    /// keyboard one counting the note that closes it
+    const SECTION_ROWS: [usize; 3] = [
+        KEYBOARD_ENTRIES.len() + 1,
+        DEBUG_ENTRIES.len(),
+        INFO_ROWS.len(),
+    ];
+
+    /// Height the panel takes once filled, which is what it has to be given
+    /// for nothing to be cut off
+    fn panel_content_height() -> f32 {
+        let sections = SECTION_ROWS.len() as f32;
+        let rows: usize = SECTION_ROWS.iter().sum();
+
+        GUIDE_PANEL_MARGIN * 2.0
+            + sections * TITLE_HEIGHT
+            + (sections - 1.0) * SECTION_GAP
+            + rows as f32 * ROW_HEIGHT
+    }
 
     #[test]
     fn the_panel_is_given_the_height_its_rows_need() {
