@@ -10,7 +10,11 @@ pub struct TcpTransport {
 
 impl TcpTransport {
     pub fn bind() -> io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", EMULATOR_PORT))?;
+        Self::bind_to(EMULATOR_PORT)
+    }
+
+    pub fn bind_to(port: u16) -> io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
 
         Ok(Self {
@@ -65,7 +69,9 @@ mod tests {
 
     #[test]
     fn bind_and_connect() {
-        let transport = TcpTransport::bind();
+        //port 0 lets the system pick a free one, the fixed port may well be
+        //taken by a running emulator
+        let transport = TcpTransport::bind_to(0);
         assert!(transport.is_ok());
     }
 }

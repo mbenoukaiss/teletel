@@ -2317,6 +2317,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-conformance"
+version = "0.1.0"
+dependencies = [
+ "teletel",
+]
+
+[[package]]
 name = "example-hello"
 version = "0.1.0"
 dependencies = [

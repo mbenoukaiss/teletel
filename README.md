@@ -18,7 +18,7 @@ ESP32, Arduino or anything else is not yet supported.
 First add the following to your `Cargo.toml` and change `minitel2` to `minitel1b` if you have a Minitel 1B:
 ```toml
 [dependencies]
-teletel = { version = "0.1.0", features = ["minitel2", "serial-terminal", "colors"] }
+teletel = { version = "0.1.0", features = ["minitel2", "serial-terminal", "tcp-terminal", "colors"] }
 ```
 
 Once you plugged or the emulator started you can use the following code to send text to it:
@@ -57,6 +57,52 @@ to the `dialout` group and log out/in:
 sudo adduser $USER dialout
 ```
 
+## Talking to the terminal
+
+Besides drawing on the screen, the `Protocole` language configures the Minitel
+itself. `ProtocolExtension` is implemented for every readable and writeable
+terminal and covers the command set of part 2 chapter 6 of the specification:
+
+```rust
+use teletel::protocol::{CopyCharacterSet, KeyboardMode, Module, ProtocolExtension, Standard, WorkingMode};
+
+term.reset()?;                                             // PRO1 RESET
+let status = term.functional_status()?;                    // page or scroll mode, 80 columns...
+term.set_working_mode(WorkingMode::Lowercase, true)?;      // lowercase keyboard
+term.set_keyboard_mode(KeyboardMode::Extended, true)?;     // cursor and editing keys
+let terminal = term.terminal_status()?;                    // carrier, socket, modem speed
+let id = term.identification()?;                           // manufacturer, model, software version
+term.set_routing(Module::Socket, Module::Screen, false)?;  // cut a link between two modules
+term.screen_copy(CopyCharacterSet::French)?;               // print the screen
+term.set_standard(Standard::Videotex)?;                    // switch standard or mode
+```
+
+The service row 0 holds the status line of the terminal. It is only reachable
+through `SetCursor`, which uses the three byte `US` form, and the cursor leaves
+it as soon as it moves down, restoring the position and attributes it had
+before:
+
+```rust
+send!(&mut term, [SetCursor(1, 0), "SERVICE"])?;
+```
+
+### Downloadable characters
+
+A Minitel 2 can be taught up to 94 shapes per character set, each one an 8 by 10
+pixel matrix. Download them, associate the set, then write the character codes
+they were stored at:
+
+```rust
+use teletel::functions::{AssociateCharacterSet, DownloadDrcs};
+use teletel::parser::{CharacterSet, DrcsSet};
+
+send!(&mut term, [
+    DownloadDrcs { set: DrcsSet::G1, first_code: 0x53, shapes: [heart] },
+    AssociateCharacterSet { set: CharacterSet::G1, drcs: true },
+    SemiGraphic(0x53u8),
+])?;
+```
+
 ## Emulator
 
 The emulator is a standalone Bevy application that listens on TCP port 3615.
@@ -77,21 +123,35 @@ cargo run -p example-semigraphic
 
 The emulator maps PC keys to Minitel function keys:
 
-| PC key    | Minitel key     |
-|-----------|-----------------|
-| F1        | Envoi           |
-| F2        | Retour          |
-| F3        | Repetition      |
-| F4        | Guide           |
-| F5        | Annulation      |
-| F6        | Sommaire        |
-| F7        | Suite           |
-| F8        | Connexion/Fin   |
-| F9        | Correction      |
-| Arrows    | Cursor movement |
-| Backspace | Correction      |
-| Enter     | Envoi           |
-| Escape    | ESC             |
+| PC key        | Minitel key               |
+|---------------|---------------------------|
+| F1            | Envoi                     |
+| F2            | Retour                    |
+| F3            | Repetition                |
+| F4            | Guide                     |
+| F5            | Annulation                |
+| F6            | Sommaire                  |
+| F7            | Suite                     |
+| F8            | Connexion/Fin             |
+| F9            | Correction                |
+| Tab           | Suite                     |
+| Shift+Tab     | Retour                    |
+| Enter         | CR                        |
+| Shift+Enter   | Envoi                     |
+| Backspace     | Correction                |
+| Arrows        | Cursor movement\*         |
+| Escape        | ESC\*                     |
+
+\* Like a real Minitel, the keyboard powers up in its standard state: the
+alphabetic keys send uppercase letters and the cursor keys and `Esc` send
+nothing at all. The server enables them with the Protocole commands, which the
+library exposes as `set_keyboard_mode` and `set_working_mode`:
+
+```rust
+term.set_keyboard_mode(KeyboardMode::Extended, true)?;   // cursor keys, Esc
+term.set_keyboard_mode(KeyboardMode::CursorKeysC0, true)?; // BS/HT/LF/VT instead of CSI
+term.set_working_mode(WorkingMode::Lowercase, true)?;    // lowercase letters
+```
 
 ### Debug tools
 
@@ -103,6 +163,8 @@ Hold Ctrl and press a key to toggle debug overlays:
 | Ctrl+C   | Highlight the current protocol cursor position              |
 | Ctrl+M   | Toggle mouse cell highlight (on by default)                 |
 | Ctrl+B   | Cycle baud rate emulation: Unlimited, 300, 1200, 4800, 9600 |
+| Ctrl+F   | Toggle the CRT filter                                       |
+| Ctrl+K   | Switch between the grey levels of a real Minitel and colors |
 
 The bottom-right corner shows current mouse position, cursor position, and baud
 rate setting.
@@ -128,8 +190,9 @@ rate setting.
             <td>disabled</td>
             <td>
               Compatibility mode for the Minitel 1B, it is not strictly necessary to enable this feature when
-              dealing with a Minitel 1B, but it disables some features that are not available on the Minitel
-              1B and avoids trying to use them without knowing.
+              dealing with a Minitel 1B, but it removes the API of the features that do not exist on that
+              model &mdash; DRCS downloading, character set association and the 80 column mixed mode &mdash;
+              so they cannot be used by mistake. The parser still understands every documented sequence.
             </td>
         </tr>
         <tr>
@@ -154,8 +217,13 @@ rate setting.
             <td><code>strict</code></td>
             <td>disabled</td>
             <td>
-              When enabled, will make the parser return errors and stop consuming input when encountering
-              an unknown or invalid sequence. If disabled a warning will be logged and parsing will continue.
+              Turns the parser diagnostics into errors. The parser always behaves like the screen module of a
+              real Minitel, which never fails: it drops the sequences it cannot interpret and resynchronises
+              on the next control code, and the sequences the specification documents as filtered out
+              (<code>SEP X</code>, <code>SS3 X</code>, unknown escape sequences, double size in rows 0 and 1,
+              size and inversion in semi-graphic mode) stay silent either way. This feature only decides
+              whether an invalid sequence is reported as an error or logged as a warning, which is useful
+              while debugging a stream.
             </td>
         </tr>
     </tbody>

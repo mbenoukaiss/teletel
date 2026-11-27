@@ -1,35 +1,63 @@
-use crate::config::{EmulatorConfig, GUIDE_PANEL_WIDTH, SCREEN_COLUMNS, SCREEN_ROWS};
-use bevy::camera::{OrthographicProjection, Projection, ScalingMode};
+use crate::config::{
+    EmulatorConfig, GUIDE_PANEL_MARGIN, SCREEN_COLUMNS, SCREEN_ROWS, SCREEN_TOTAL_ROWS,
+};
+use bevy::camera::{OrthographicProjection, Projection, ScalingMode, Viewport};
 use bevy::prelude::*;
+use bevy::camera::visibility::RenderLayers;
 use bevy::sprite::Anchor;
 
 use super::crt::CrtMaterial;
 use super::debug::*;
 use super::palette::cell_position;
 use super::{
-    CellEntities, CursorOverlay, TerminalEntities, BACKGROUND_Z, CURSOR_Z, DEBUG_HIGHLIGHT_Z,
-    FOREGROUND_Z,
+    CellEntities, CursorOverlay, PanelCamera, TerminalCamera, TerminalEntities, BACKGROUND_Z,
+    CURSOR_Z, DEBUG_HIGHLIGHT_Z, FOREGROUND_Z, PANEL_LAYER,
 };
 
 pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>) {
     let screen_size = config.screen_size();
-    let total_height = screen_size.y + config.cell_size.y * 2.0;
 
+    //the screen keeps its aspect ratio, stays centred in what the panel leaves
+    //of the window and grows as much as it can, with black all around
     commands.spawn((
         Camera2d,
+        Camera {
+            order: 0,
+            ..default()
+        },
         Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::FixedVertical {
-                viewport_height: total_height,
+            scaling_mode: ScalingMode::AutoMin {
+                min_width: screen_size.x + config.cell_size.x,
+                min_height: screen_size.y + config.cell_size.y,
             },
             ..OrthographicProjection::default_2d()
         }),
-        Transform::from_translation(Vec3::new(GUIDE_PANEL_WIDTH / 2.0, 0.0, 0.0)),
+        Transform::default(),
         CrtMaterial::default(),
+        TerminalCamera,
+    ));
+
+    //the panel is drawn by its own camera, one world unit per pixel, so it
+    //keeps the same size whatever the window size
+    commands.spawn((
+        Camera2d,
+        Camera {
+            order: 1,
+            clear_color: ClearColorConfig::None,
+            ..default()
+        },
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::WindowSize,
+            ..OrthographicProjection::default_2d()
+        }),
+        Transform::default(),
+        RenderLayers::layer(PANEL_LAYER),
+        PanelCamera,
     ));
 
     // cell entities (background + foreground per cell)
-    let mut cells = Vec::with_capacity((SCREEN_COLUMNS as usize) * (SCREEN_ROWS as usize));
-    for y in 1..=SCREEN_ROWS {
+    let mut cells = Vec::with_capacity((SCREEN_COLUMNS as usize) * (SCREEN_TOTAL_ROWS as usize));
+    for y in 0..=SCREEN_ROWS {
         for x in 1..=SCREEN_COLUMNS {
             let position = cell_position(&config, x, y);
             let background = commands
@@ -67,115 +95,7 @@ pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>
 
     commands.insert_resource(TerminalEntities { cells, cursor });
 
-    // --- Guide panel ---
-    let guide_x = screen_size.x / 2.0 + config.cell_size.x + 10.0;
-    let guide_top = screen_size.y / 2.0 - config.cell_size.y;
-    let label_offset = 70.0;
-
-    let title_style = (
-        TextFont {
-            font_size: 14.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.7, 0.7, 0.7)),
-    );
-
-    let key_style = (
-        TextFont {
-            font_size: 12.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.5, 0.5, 0.5)),
-    );
-
-    // keyboard section
-    let keyboard_entries: &[(&str, &str)] = &[
-        ("F1", "Envoi"),
-        ("F2", "Retour"),
-        ("F3", "Repetition"),
-        ("F4", "Guide"),
-        ("F5", "Annulation"),
-        ("F6", "Sommaire"),
-        ("F7", "Suite"),
-        ("F8", "Connexion/Fin"),
-        ("F9", "Correction"),
-        ("", ""),
-        ("Arrows", "Cursor"),
-        ("Bksp", "Correction"),
-        ("Enter", "Envoi"),
-        ("Esc", "Escape"),
-    ];
-
-    let mut y = guide_top;
-    commands.spawn((
-        Text2d::new("Keyboard"),
-        title_style.clone(),
-        Anchor::TOP_LEFT,
-        Transform::from_translation(Vec3::new(guide_x, y, FOREGROUND_Z)),
-    ));
-    y -= 22.0;
-
-    for (key, label) in keyboard_entries {
-        if key.is_empty() {
-            y -= 16.0;
-            continue;
-        }
-        commands.spawn((
-            Text2d::new(*key),
-            key_style.clone(),
-            Anchor::TOP_LEFT,
-            Transform::from_translation(Vec3::new(guide_x, y, FOREGROUND_Z)),
-        ));
-        commands.spawn((
-            Text2d::new(*label),
-            key_style.clone(),
-            Anchor::TOP_LEFT,
-            Transform::from_translation(Vec3::new(guide_x + label_offset, y, FOREGROUND_Z)),
-        ));
-        y -= 16.0;
-    }
-
-    // debug section
-    y -= 8.0;
-    commands.spawn((
-        Text2d::new("Debug"),
-        title_style.clone(),
-        Anchor::TOP_LEFT,
-        Transform::from_translation(Vec3::new(guide_x, y, FOREGROUND_Z)),
-    ));
-    y -= 22.0;
-
-    let debug_entries: &[(&str, &str, Option<DebugToggleLabel>)] = &[
-        ("Ctrl+G", "Grid", Some(DebugToggleLabel::Grid)),
-        ("Ctrl+C", "Cursor", Some(DebugToggleLabel::Cursor)),
-        ("Ctrl+M", "Mouse", Some(DebugToggleLabel::Mouse)),
-        ("Ctrl+F", "CRT filter", Some(DebugToggleLabel::Crt)),
-        ("Ctrl+B", "Baud rate", None),
-    ];
-
-    let enabled_color = TextColor(Color::srgb(0.8, 0.8, 0.8));
-
-    for (key, label, toggle) in debug_entries {
-        commands.spawn((
-            Text2d::new(*key),
-            key_style.clone(),
-            Anchor::TOP_LEFT,
-            Transform::from_translation(Vec3::new(guide_x, y, FOREGROUND_Z)),
-        ));
-        let mut label_entity = commands.spawn((
-            Text2d::new(*label),
-            key_style.clone(),
-            Anchor::TOP_LEFT,
-            Transform::from_translation(Vec3::new(guide_x + label_offset, y, FOREGROUND_Z)),
-        ));
-        if let Some(toggle) = toggle {
-            label_entity.insert(*toggle);
-            if *toggle == DebugToggleLabel::Mouse || *toggle == DebugToggleLabel::Crt {
-                label_entity.insert(enabled_color.clone());
-            }
-        }
-        y -= 16.0;
-    }
+    spawn_panel(&mut commands);
 
     // --- Debug overlay sprites ---
     commands.spawn((
@@ -218,9 +138,10 @@ pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>
         ));
     }
 
+    //the lines mark the page rows, which start below the service row
     for row in [0u8, 6, 12, 18, 24] {
         let color = if row == 0 || row == 12 || row == 24 { grid_strong } else { grid_weak };
-        let line_y = grid_top - row as f32 * ch;
+        let line_y = grid_top - (row + 1) as f32 * ch;
         commands.spawn((
             Sprite::from_color(color, Vec2::new(screen_size.x, 1.0)),
             Transform::from_translation(Vec3::new(grid_left, line_y, DEBUG_HIGHLIGHT_Z)),
@@ -231,81 +152,247 @@ pub(super) fn setup_terminal(mut commands: Commands, config: Res<EmulatorConfig>
         ));
     }
 
-    // --- Info table ---
-    let table_x = guide_x;
-    let table_bottom = -screen_size.y / 2.0;
-    let row_height = 16.0;
-    let col1_x = table_x;
-    let col2_x = table_x + 55.0;
-    let col3_x = table_x + 95.0;
+}
 
-    let ty = table_bottom + row_height * 3.0 + 6.0;
-    commands.spawn((
-        Text2d::new("Information"),
-        title_style,
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(table_x, ty, FOREGROUND_Z)),
-    ));
+/// Fills the side panel, which the panel camera draws with its top left corner
+/// at the origin so every position is a plain offset from it.
+fn spawn_panel(commands: &mut Commands) {
+    const TITLE_HEIGHT: f32 = 22.0;
+    const ROW_HEIGHT: f32 = 16.0;
+    const SECTION_GAP: f32 = 10.0;
+    const LABEL_OFFSET: f32 = 70.0;
 
-    // mouse row
-    let ty = table_bottom + row_height * 2.0;
-    commands.spawn((
-        Text2d::new("Mouse"),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col1_x, ty, FOREGROUND_Z)),
-    ));
-    commands.spawn((
-        Text2d::new(""),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col2_x, ty, FOREGROUND_Z)),
-        DebugMouseCol,
-    ));
-    commands.spawn((
-        Text2d::new(""),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col3_x, ty, FOREGROUND_Z)),
-        DebugMouseRow,
-    ));
+    let title_style = (
+        TextFont {
+            font_size: 14.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.7, 0.7, 0.7)),
+    );
 
-    // cursor row
-    let ty = table_bottom + row_height;
-    commands.spawn((
-        Text2d::new("Cursor"),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col1_x, ty, FOREGROUND_Z)),
-    ));
-    commands.spawn((
-        Text2d::new(""),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col2_x, ty, FOREGROUND_Z)),
-        DebugCursorCol,
-    ));
-    commands.spawn((
-        Text2d::new(""),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col3_x, ty, FOREGROUND_Z)),
-        DebugCursorRow,
-    ));
+    let key_style = (
+        TextFont {
+            font_size: 12.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.5, 0.5, 0.5)),
+    );
 
-    // baud row
-    let ty = table_bottom;
-    commands.spawn((
-        Text2d::new("Baud"),
-        key_style.clone(),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col1_x, ty, FOREGROUND_Z)),
-    ));
-    commands.spawn((
-        Text2d::new("Unlim."),
-        key_style,
-        Anchor::BOTTOM_LEFT,
-        Transform::from_translation(Vec3::new(col2_x, ty, FOREGROUND_Z)),
-        DebugBaudText,
-    ));
+    let left = GUIDE_PANEL_MARGIN;
+    let mut y = -GUIDE_PANEL_MARGIN;
+
+    let title = |commands: &mut Commands, text: &str, y: f32| {
+        commands.spawn((
+            Text2d::new(text.to_owned()),
+            title_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+    };
+
+    title(commands, "Keyboard", y);
+    y -= TITLE_HEIGHT;
+
+    let keyboard_entries: &[(&str, &str)] = &[
+        ("F1", "Envoi"),
+        ("F2", "Retour"),
+        ("F3", "Repetition"),
+        ("F4", "Guide"),
+        ("F5", "Annulation"),
+        ("F6", "Sommaire"),
+        ("F7", "Suite"),
+        ("F8", "Connexion/Fin"),
+        ("F9", "Correction"),
+        ("Tab", "Suite"),
+        ("Shift+Tab", "Retour"),
+        ("Enter", "CR"),
+        ("Shift+Ent", "Envoi"),
+        ("Bksp", "Correction"),
+        ("Arrows", "Cursor *"),
+        ("Esc", "Escape *"),
+        ("*", "extended kbd"),
+    ];
+
+    for (key, label) in keyboard_entries {
+        commands.spawn((
+            Text2d::new((*key).to_owned()),
+            key_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+        commands.spawn((
+            Text2d::new((*label).to_owned()),
+            key_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left + LABEL_OFFSET, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+        y -= ROW_HEIGHT;
+    }
+
+    y -= SECTION_GAP;
+    title(commands, "Debug", y);
+    y -= TITLE_HEIGHT;
+
+    let debug_entries: &[(&str, &str, Option<DebugToggleLabel>)] = &[
+        ("Ctrl+G", "Grid", Some(DebugToggleLabel::Grid)),
+        ("Ctrl+C", "Cursor", Some(DebugToggleLabel::Cursor)),
+        ("Ctrl+M", "Mouse", Some(DebugToggleLabel::Mouse)),
+        ("Ctrl+F", "CRT filter", Some(DebugToggleLabel::Crt)),
+        ("Ctrl+K", "Colors", Some(DebugToggleLabel::Colors)),
+        ("Ctrl+B", "Baud rate", None),
+    ];
+
+    let enabled_color = TextColor(Color::srgb(0.8, 0.8, 0.8));
+
+    for (key, label, toggle) in debug_entries {
+        commands.spawn((
+            Text2d::new((*key).to_owned()),
+            key_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+
+        let mut label_entity = commands.spawn((
+            Text2d::new((*label).to_owned()),
+            key_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left + LABEL_OFFSET, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+
+        if let Some(toggle) = toggle {
+            label_entity.insert(*toggle);
+
+            if *toggle == DebugToggleLabel::Mouse || *toggle == DebugToggleLabel::Crt {
+                label_entity.insert(enabled_color.clone());
+            }
+        }
+
+        y -= ROW_HEIGHT;
+    }
+
+    y -= SECTION_GAP;
+    title(commands, "Information", y);
+    y -= TITLE_HEIGHT;
+
+    let value_offset = 60.0;
+    let second_value_offset = 100.0;
+
+    let rows: [(&str, Option<DebugInfoField>, Option<DebugInfoField>); 3] = [
+        (
+            "Mouse",
+            Some(DebugInfoField::MouseColumn),
+            Some(DebugInfoField::MouseRow),
+        ),
+        (
+            "Cursor",
+            Some(DebugInfoField::CursorColumn),
+            Some(DebugInfoField::CursorRow),
+        ),
+        ("Baud", Some(DebugInfoField::BaudRate), None),
+    ];
+
+    for (label, first, second) in rows {
+        commands.spawn((
+            Text2d::new(label.to_owned()),
+            key_style.clone(),
+            Anchor::TOP_LEFT,
+            Transform::from_translation(Vec3::new(left, y, FOREGROUND_Z)),
+            RenderLayers::layer(PANEL_LAYER),
+        ));
+
+        for (field, offset) in [(first, value_offset), (second, second_value_offset)] {
+            let Some(field) = field else {
+                continue;
+            };
+
+            let mut entity = commands.spawn((
+                Text2d::new(String::new()),
+                key_style.clone(),
+                Anchor::TOP_LEFT,
+                Transform::from_translation(Vec3::new(left + offset, y, FOREGROUND_Z)),
+                RenderLayers::layer(PANEL_LAYER),
+            ));
+
+            match field {
+                DebugInfoField::MouseColumn => entity.insert(DebugMouseCol),
+                DebugInfoField::MouseRow => entity.insert(DebugMouseRow),
+                DebugInfoField::CursorColumn => entity.insert(DebugCursorCol),
+                DebugInfoField::CursorRow => entity.insert(DebugCursorRow),
+                DebugInfoField::BaudRate => entity.insert(DebugBaudText),
+            };
+        }
+
+        y -= ROW_HEIGHT;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DebugInfoField {
+    MouseColumn,
+    MouseRow,
+    CursorColumn,
+    CursorRow,
+    BaudRate,
+}
+
+/// Keeps the screen as large as it can be in the window while the panel holds
+/// its size in pixels on the right, with black filling whatever is left.
+pub(super) fn fit_layout_to_window(
+    config: Res<EmulatorConfig>,
+    windows: Query<&Window>,
+    mut cameras: ParamSet<(
+        Query<&mut Camera, With<TerminalCamera>>,
+        Query<(&mut Camera, &mut Transform, &mut Projection), With<PanelCamera>>,
+    )>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+
+    let logical = Vec2::new(window.width(), window.height());
+    if logical.x <= 0.0 || logical.y <= 0.0 {
+        return;
+    }
+
+    let (panel_width, panel_scale) = config.panel_layout(logical.x, logical.y);
+    let factor = window.scale_factor();
+    let physical = UVec2::new(window.physical_width(), window.physical_height());
+    let panel_physical = (panel_width * factor).round().min(physical.x as f32) as u32;
+    let screen_physical = physical.x.saturating_sub(panel_physical);
+
+    if let Ok(mut camera) = cameras.p0().single_mut() {
+        camera.viewport = (screen_physical > 0 && physical.y > 0).then(|| Viewport {
+            physical_position: UVec2::ZERO,
+            physical_size: UVec2::new(screen_physical, physical.y),
+            ..default()
+        });
+    }
+
+    if let Ok((mut camera, mut transform, mut projection)) = cameras.p1().single_mut() {
+        camera.viewport = (panel_physical > 0 && physical.y > 0).then(|| Viewport {
+            physical_position: UVec2::new(screen_physical, 0),
+            physical_size: UVec2::new(panel_physical, physical.y),
+            ..default()
+        });
+
+        if let Projection::Orthographic(ortho) = projection.as_mut() {
+            //a scale above one shows more world units in the strip, which draws
+            //the panel smaller when the window cannot hold it at full size
+            ortho.scale = if panel_scale > 0.0 {
+                1.0 / panel_scale
+            } else {
+                1.0
+            };
+        }
+
+        //put the origin of the panel at the top left corner of its strip
+        let visible = Vec2::new(panel_width, logical.y) / panel_scale.max(f32::EPSILON);
+        transform.translation.x = visible.x / 2.0;
+        transform.translation.y = -visible.y / 2.0;
+    }
 }

@@ -34,9 +34,9 @@ impl ToTerminal for char {
             'œ' => term.write(&[SS2, LOWER_OE]),
             'Œ' => term.write(&[SS2, UPPER_OE]),
             'ß' | 'ẞ' => term.write(&[SS2, ESZETT]),
+            //£ is only in G2, while # and $ are in G0 at 2/3 and 2/4 and go
+            //through the default branch below (p100 and p103)
             '£' => term.write(&[SS2, POUND]),
-            '$' => term.write(&[SS2, DOLLAR]),
-            '#' => term.write(&[SS2, NUMBER_SIGN]),
             '←' => term.write(&[SS2, ARROW_LEFT]),
             '↑' => term.write(&[SS2, ARROW_UP]),
             '→' => term.write(&[SS2, ARROW_RIGHT]),
@@ -191,13 +191,14 @@ mod tests {
         '£'.to_terminal(&mut buf).unwrap();
         assert_eq!(buf.data(), &[0x19, 0x23]);
 
+        //# and $ are part of G0 and need no single shot (p100)
         let mut buf = RawBuffer::new();
         '$'.to_terminal(&mut buf).unwrap();
-        assert_eq!(buf.data(), &[0x19, 0x24]);
+        assert_eq!(buf.data(), &[0x24]);
 
         let mut buf = RawBuffer::new();
         '#'.to_terminal(&mut buf).unwrap();
-        assert_eq!(buf.data(), &[0x19, 0x26]);
+        assert_eq!(buf.data(), &[0x23]);
 
         let mut buf = RawBuffer::new();
         '←'.to_terminal(&mut buf).unwrap();

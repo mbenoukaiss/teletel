@@ -35,6 +35,7 @@ impl Plugin for EmulatorPlugin {
                     terminal::advance_blink_phase,
                     terminal::render_terminal,
                     debug::update_debug_overlay,
+                    setup::fit_layout_to_window,
                     crt::update_crt_screen_bounds,
                 )
                     .chain(),
@@ -82,3 +83,15 @@ struct CellEntities {
 
 #[derive(Component)]
 struct CursorOverlay;
+
+/// Camera drawing the Minitel screen, which keeps its aspect ratio and fills
+/// the window apart from the side panel
+#[derive(Component)]
+struct TerminalCamera;
+
+/// Camera drawing the side panel, which keeps a constant size in pixels
+#[derive(Component)]
+struct PanelCamera;
+
+/// Render layer the side panel is drawn on, so the screen camera ignores it
+const PANEL_LAYER: usize = 1;

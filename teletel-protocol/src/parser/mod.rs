@@ -66,6 +66,142 @@ pub enum CharacterSet {
     G1,
 }
 
+/// One of the two downloadable character sets of the Minitel 2. `G0` is
+/// displayed with the attributes of the alphanumeric set and `G1` with those of
+/// the semi-graphic set.
+///
+/// Documented in the Minitel 2 specification, page 34.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+pub enum DrcsSet {
+    G0,
+    G1,
+}
+
+/// The 94 shapes of a downloadable character set, each one an 8 by 10 pixel
+/// matrix stored as ten rows of eight bits, the most significant bit being the
+/// leftmost pixel.
+#[derive(Copy, Clone)]
+pub struct DrcsShapes([[u8; drcs::SHAPE_HEIGHT]; 94]);
+
+impl DrcsShapes {
+    fn index(code: u8) -> Option<usize> {
+        if (drcs::FIRST_CODE..=drcs::LAST_CODE).contains(&code) {
+            Some((code - drcs::FIRST_CODE) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Rows of the shape downloaded for the given character code, if any.
+    pub fn shape(&self, code: u8) -> Option<&[u8; drcs::SHAPE_HEIGHT]> {
+        Self::index(code).map(|index| &self.0[index])
+    }
+
+    fn set(&mut self, code: u8, rows: [u8; drcs::SHAPE_HEIGHT]) {
+        if let Some(index) = Self::index(code) {
+            self.0[index] = rows;
+        }
+    }
+}
+
+impl Default for DrcsShapes {
+    fn default() -> Self {
+        Self([[0; drcs::SHAPE_HEIGHT]; 94])
+    }
+}
+
+impl Debug for DrcsShapes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str("DrcsShapes")
+    }
+}
+
+/// Collects the shapes of a download in progress, started by `US 2/3 Y` and
+/// ended by the next `US X`.
+///
+/// Documented in the Minitel 2 specification, pages 36 and 37.
+#[derive(Debug)]
+struct DrcsDownload {
+    set: DrcsSet,
+    /// character code the shape being read is downloaded to
+    code: u8,
+    /// pixel rows of the shape being read
+    rows: [u8; drcs::SHAPE_HEIGHT],
+    /// number of pixels already written in the shape being read
+    pixels: usize,
+    /// a shape delimiter has been received and the shape is being filled
+    started: bool,
+}
+
+impl DrcsDownload {
+    fn new(set: DrcsSet, code: u8) -> Self {
+        Self {
+            set,
+            code,
+            rows: [0; drcs::SHAPE_HEIGHT],
+            pixels: 0,
+            started: false,
+        }
+    }
+
+    fn consume(&mut self, byte: u8, shapes: &mut DrcsShapes) {
+        match byte {
+            //NUL does nothing at all during a download
+            NUL => {}
+            //the delimiter closes the shape being read and starts the next one
+            drcs::SHAPE_DELIMITER => {
+                self.flush(shapes);
+                self.started = true;
+            }
+            //only the six low bits of the data bytes are used, the shape is
+            //filled from its top left corner
+            _ if self.started => {
+                let bits = if (0x40..=0x7F).contains(&byte) {
+                    byte & 0b0011_1111
+                } else {
+                    //any other code fills the matching pixels with the
+                    //background colour and does not resynchronise
+                    0
+                };
+
+                for offset in (0..6).rev() {
+                    self.push_pixel(bits >> offset & 1);
+                }
+            }
+            //bytes received while waiting for a delimiter are filtered out
+            _ => {}
+        }
+    }
+
+    fn push_pixel(&mut self, pixel: u8) {
+        let row = self.pixels / drcs::SHAPE_WIDTH;
+        let column = self.pixels % drcs::SHAPE_WIDTH;
+
+        //the four extra bits of the fourteenth byte are not used
+        if row >= drcs::SHAPE_HEIGHT {
+            return;
+        }
+
+        self.rows[row] |= pixel << (drcs::SHAPE_WIDTH - 1 - column);
+        self.pixels += 1;
+    }
+
+    /// Stores the shape being read, the pixels that are missing staying in the
+    /// background colour, and moves on to the next character code.
+    fn flush(&mut self, shapes: &mut DrcsShapes) {
+        if !self.started {
+            return;
+        }
+
+        shapes.set(self.code, self.rows);
+
+        self.code = self.code.saturating_add(1);
+        self.rows = [0; drcs::SHAPE_HEIGHT];
+        self.pixels = 0;
+        self.started = false;
+    }
+}
+
 impl Parsable for CharacterSet {
     fn new(_ctx: &Context, byte: u8) -> Result<Self, Error> {
         match byte {
@@ -351,31 +487,38 @@ impl ToCharacter for SpecialCharacter {
     }
 }
 
-#[derive(Eq, PartialEq, Debug)]
-enum Protocol {
-    Pro1,
-    Pro2,
-    Pro3,
-    Reset,
-    RequestSpeed,
-    SetSpeed(Option<u8>),
-    Toggle2(bool),
-    Toggle3(bool),
-    Scroll(bool),
-    ToggleScreen(bool),
-    Sleep(bool),
+/// A command of the Protocole language. `PRO1`, `PRO2` and `PRO3` only differ by
+/// the number of bytes that follow them, so they are collected the same way and
+/// only the commands concerning the screen module are acted upon.
+///
+/// Documented on page 134.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+struct Protocol {
+    expected: u8,
+    received: u8,
+    bytes: [u8; 3],
+}
+
+impl Protocol {
+    fn matches(&self, command: &[u8]) -> bool {
+        self.received as usize == command.len() && &self.bytes[..command.len()] == command
+    }
 }
 
 impl Parsable for Protocol {
     fn new(_ctx: &Context, byte: u8) -> Result<Self, Error> {
-        let result = match byte {
-            PRO1 => Protocol::Pro1,
-            PRO2 => Protocol::Pro2,
-            PRO3 => Protocol::Pro3,
+        let expected = match byte {
+            PRO1 => 1,
+            PRO2 => 2,
+            PRO3 => 3,
             _ => err!("Invalid protocol sequence starting with {:#04X}", byte),
         };
 
-        Ok(result)
+        Ok(Protocol {
+            expected,
+            received: 0,
+            bytes: [0; 3],
+        })
     }
 
     fn supports(_ctx: &Context, byte: u8) -> bool {
@@ -383,75 +526,23 @@ impl Parsable for Protocol {
     }
 
     fn consume(&mut self, _ctx: &Context, byte: u8) -> Result<Self, Error> {
-        let result = match self {
-            Protocol::Pro1 => match byte {
-                RESET => Protocol::Reset,
-                REQ_SPEED => Protocol::RequestSpeed,
-                _ => err!(
-                    "Unsupported or invalid PRO1 sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            Protocol::Pro2 => match byte {
-                PROG => Protocol::SetSpeed(None),
-                START => Protocol::Toggle2(true),
-                STOP => Protocol::Toggle2(false),
-                _ => err!(
-                    "Unsupported or invalid PRO2 sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            Protocol::Pro3 => match byte {
-                START => Protocol::Toggle3(true),
-                STOP => Protocol::Toggle3(false),
-                _ => err!(
-                    "Unsupported or invalid PRO3 sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            Protocol::SetSpeed(None) => Protocol::SetSpeed(Some(byte)),
-            Protocol::Toggle2(value) => match byte {
-                SCROLL => Protocol::Scroll(*value),
-                _ => err!(
-                    "Unsupported or invalid PRO2 start/stop sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            Protocol::Toggle3(value) => match byte {
-                SCREEN => Protocol::ToggleScreen(*value),
-                _ => err!(
-                    "Unsupported or invalid PRO3 start/stop sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            Protocol::ToggleScreen(value) => match byte {
-                0x41 => Protocol::Sleep(*value),
-                _ => err!(
-                    "Unsupported or invalid protocol toggle screen sequence starting with {:#04X}",
-                    byte
-                ),
-            },
-            _ => err!(
+        if self.received >= self.expected {
+            err!(
                 "Protocol sequence {:?} does not support additional bytes ({:#04X})",
                 self,
                 byte
-            ),
-        };
+            );
+        }
 
-        Ok(result)
+        let mut next = *self;
+        next.bytes[next.received as usize] = byte;
+        next.received += 1;
+
+        Ok(next)
     }
 
     fn is_complete(&self) -> bool {
-        !matches!(
-            self,
-            Protocol::Pro1
-                | Protocol::Pro2
-                | Protocol::Pro3
-                | Protocol::SetSpeed(None)
-                | Protocol::Toggle2(_)
-                | Protocol::Toggle3(_)
-                | Protocol::ToggleScreen(_)
-        )
+        self.received == self.expected
     }
 }
 
@@ -465,7 +556,6 @@ enum Csi {
     MoveLeft(u8),
     IncompleteSetCursor(Option<u8>, Option<u8>),
     SetCursor(u8, u8),
-    InsertSpacesFromCursorToEol,
     ClearFromCursorToEos,
     ClearFromSosToCursor,
     ClearScreenKeepCursorPos,
@@ -489,10 +579,6 @@ impl Parsable for Csi {
             );
         }
 
-        if ctx.cursor_y == 0 {
-            err!("CSI codes are not supported in row 0"); //p95
-        }
-
         Ok(Csi::Incomplete)
     }
 
@@ -503,7 +589,6 @@ impl Parsable for Csi {
     fn consume(&mut self, ctx: &Context, byte: u8) -> Result<Self, Error> {
         let result = match self {
             Csi::Incomplete => match byte {
-                CAN => Csi::InsertSpacesFromCursorToEol,
                 0x30..=0x39 => Csi::Quantified(byte - 0x30),
                 0x4A => Csi::ClearFromCursorToEos,
                 0x4B => Csi::ClearFromCursorToEol,
@@ -513,7 +598,7 @@ impl Parsable for Csi {
                 ),
             },
             Csi::Quantified(value) => match byte {
-                0x30..=0x39 => Csi::Quantified(*value * 10 + (byte - 0x30)),
+                0x30..=0x39 => Csi::Quantified(value.saturating_mul(10).saturating_add(byte - 0x30)),
                 0x3B => Csi::IncompleteSetCursor(None, Some(*value)),
                 0x41 => Csi::MoveUp(*value),
                 0x42 => Csi::MoveDown(*value),
@@ -537,7 +622,10 @@ impl Parsable for Csi {
                 ),
             },
             Csi::IncompleteSetCursor(x, Some(y)) if (0x30..=0x39).contains(&byte) => {
-                Csi::IncompleteSetCursor(Some(x.unwrap_or(0) * 10 + (byte - 0x30)), Some(*y))
+                Csi::IncompleteSetCursor(
+                    Some(x.unwrap_or(0).saturating_mul(10).saturating_add(byte - 0x30)),
+                    Some(*y),
+                )
             }
             Csi::IncompleteSetCursor(Some(x), Some(y)) if byte == 0x48 => {
                 if (1..=ctx.screen_width).contains(x) && (1..=ctx.screen_height).contains(y) {
@@ -590,10 +678,18 @@ enum EscapedSequence {
     Underline(bool),
     Mask(bool),
     GetCursorPosition,
-    IncompleteStopIgnore,
-    Ignore(Option<bool>),
+    IncompleteStopTransparency,
+    /// `ESC 2/5` puts the screen module in transparent mode, `ESC 2/F 3/F` leaves it
+    StartTransparency,
+    StopTransparency,
     IncompleteScreenMasking(u8),
     ScreenMasking(bool),
+    Filtered(Filter),
+    /// `ESC 2/8 ...` and `ESC 2/9 ...`, which associate either the base set or
+    /// the downloaded set to G0 and G1
+    IncompleteAssociate(CharacterSet),
+    IncompleteAssociateDrcs(CharacterSet),
+    Associate(CharacterSet, bool),
 }
 
 impl Parsable for EscapedSequence {
@@ -629,18 +725,51 @@ impl Parsable for EscapedSequence {
                 STOP_UNDERLINE => EscapedSequence::Underline(false),
                 MASK => EscapedSequence::Mask(true),
                 UNMASK => EscapedSequence::Mask(false),
+                //the Minitel gives protocol sequences priority and is able to extract one
+                //from inside any other sequence (p134), which is not implemented here: a
+                //protocol sequence is only recognised on a sequence boundary
                 PRO1 | PRO2 | PRO3 => EscapedSequence::Protocol(Protocol::new(ctx, byte)?),
                 CSI => EscapedSequence::Csi(Csi::new(ctx, byte)?),
                 0x61 => EscapedSequence::GetCursorPosition,
-                0x25 => EscapedSequence::Ignore(None),
-                0x2F => EscapedSequence::IncompleteStopIgnore,
+                0x25 => EscapedSequence::StartTransparency,
+                0x2F => EscapedSequence::IncompleteStopTransparency,
                 0x23 => EscapedSequence::IncompleteScreenMasking(1),
+                //dropped by the screen module (p99)
+                0x35 | 0x36 | 0x37 => EscapedSequence::Filtered(Filter::Parameter),
+                //character set association, Minitel 2 only
+                drcs::ASSOCIATE_G0 => EscapedSequence::IncompleteAssociate(CharacterSet::G0),
+                drcs::ASSOCIATE_G1 => EscapedSequence::IncompleteAssociate(CharacterSet::G1),
+                //ISO 2022 announcement sequences, also dropped (p99)
+                0x20..=0x2F => EscapedSequence::Filtered(Filter::Iso2022),
                 _ => err!("Invalid escaped sequence starting with {:#04X}", byte),
             },
-            EscapedSequence::IncompleteStopIgnore if byte == 0x3F => {
-                EscapedSequence::Ignore(Some(false))
+            EscapedSequence::IncompleteStopTransparency if byte == 0x3F => {
+                EscapedSequence::StopTransparency
             }
-            EscapedSequence::Ignore(None) => EscapedSequence::Ignore(Some(byte != 0x40)),
+            //ESC 2/8 4/0 and ESC 2/9 6/3 go back to the base sets, while
+            //ESC 2/8 2/0 4/2 and ESC 2/9 2/0 4/3 associate the DRCS sets
+            EscapedSequence::IncompleteAssociate(CharacterSet::G0) if byte == drcs::BASE_G0 => {
+                EscapedSequence::Associate(CharacterSet::G0, false)
+            }
+            EscapedSequence::IncompleteAssociate(CharacterSet::G1) if byte == drcs::BASE_G1 => {
+                EscapedSequence::Associate(CharacterSet::G1, false)
+            }
+            EscapedSequence::IncompleteAssociate(set) if byte == drcs::HEADER_PADDING => {
+                EscapedSequence::IncompleteAssociateDrcs(*set)
+            }
+            EscapedSequence::IncompleteAssociateDrcs(CharacterSet::G0)
+                if byte == drcs::HEADER_G0 =>
+            {
+                EscapedSequence::Associate(CharacterSet::G0, true)
+            }
+            EscapedSequence::IncompleteAssociateDrcs(CharacterSet::G1)
+                if byte == drcs::HEADER_G1 =>
+            {
+                EscapedSequence::Associate(CharacterSet::G1, true)
+            }
+            EscapedSequence::Filtered(filter) => {
+                EscapedSequence::Filtered(filter.consume(ctx, byte)?)
+            }
             EscapedSequence::Csi(csi) => EscapedSequence::Csi(csi.consume(ctx, byte)?),
             EscapedSequence::Protocol(pro) => EscapedSequence::Protocol(pro.consume(ctx, byte)?),
             EscapedSequence::IncompleteScreenMasking(1) if byte == 0x20 => {
@@ -669,11 +798,71 @@ impl Parsable for EscapedSequence {
             EscapedSequence::Incomplete => false,
             EscapedSequence::Csi(csi) => csi.is_complete(),
             EscapedSequence::Protocol(pro) => pro.is_complete(),
-            EscapedSequence::IncompleteStopIgnore => false,
-            EscapedSequence::Ignore(None) => false,
+            EscapedSequence::IncompleteStopTransparency => false,
+            EscapedSequence::IncompleteAssociate(_) => false,
+            EscapedSequence::IncompleteAssociateDrcs(_) => false,
+            EscapedSequence::Filtered(filter) => filter.is_complete(),
             EscapedSequence::IncompleteScreenMasking(_) => false,
             _ => true,
         }
+    }
+}
+
+/// The two commands introduced by `US 2/3`: the header choosing which set the
+/// next shapes are downloaded to, and the transfer itself which names the
+/// character code of its first shape.
+///
+/// Documented in the Minitel 2 specification, pages 36 and 37.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+enum Drcs {
+    Incomplete,
+    /// `US 2/3 2/0 ...`, with the number of padding bytes already received
+    Header(u8),
+    /// the set has been read, only `4/9` is still expected
+    IncompleteSetHeader(DrcsSet),
+    SetHeader(DrcsSet),
+    /// `US 2/3 Y`, the shapes that follow go to code `Y` and the ones after it
+    Transfer(u8),
+}
+
+impl Parsable for Drcs {
+    fn new(_ctx: &Context, _byte: u8) -> Result<Self, Error> {
+        Ok(Drcs::Incomplete)
+    }
+
+    fn supports(_ctx: &Context, byte: u8) -> bool {
+        byte == drcs::DOWNLOAD
+    }
+
+    fn consume(&mut self, _ctx: &Context, byte: u8) -> Result<Self, Error> {
+        let result = match self {
+            //the header starts with three padding bytes, anything else in the
+            //downloadable range is the first character code of a transfer
+            Drcs::Incomplete if byte == drcs::HEADER_PADDING => Drcs::Header(1),
+            Drcs::Incomplete if (drcs::FIRST_CODE..=drcs::LAST_CODE).contains(&byte) => {
+                Drcs::Transfer(byte)
+            }
+            Drcs::Header(count) if byte == drcs::HEADER_PADDING && *count < 3 => {
+                Drcs::Header(*count + 1)
+            }
+            Drcs::Header(3) => match byte {
+                drcs::HEADER_G0 => Drcs::IncompleteSetHeader(DrcsSet::G0),
+                drcs::HEADER_G1 => Drcs::IncompleteSetHeader(DrcsSet::G1),
+                _ => err!("Invalid DRCS header set {:#04X}", byte),
+            },
+            Drcs::IncompleteSetHeader(set) if byte == drcs::HEADER_END => Drcs::SetHeader(*set),
+            _ => err!(
+                "DRCS command {:?} does not accept the byte {:#04X}",
+                self,
+                byte
+            ),
+        };
+
+        Ok(result)
+    }
+
+    fn is_complete(&self) -> bool {
+        matches!(self, Drcs::SetHeader(_) | Drcs::Transfer(_))
     }
 }
 
@@ -683,6 +872,52 @@ enum Direction {
     Down,
     Right,
     Left,
+}
+
+/// Sequences the screen module drops without acting on them: `SEP X`, `SS3 X`,
+/// `ESC 3/5 X`, `ESC 3/6 X`, `ESC 3/7 X` and the ISO 2022 announcement sequences
+/// `ESC 2/X 2/Y ... F`. `X` is a visible character from columns 2 to 7; a C0 code
+/// instead resynchronises the parser, which [`Parser::consume`] takes care of.
+///
+/// Documented on page 99.
+#[derive(Eq, PartialEq, Debug)]
+enum Filter {
+    /// Waiting for the single visible character closing the sequence.
+    Parameter,
+    /// `ESC 2/X ...`: intermediate bytes in column 2, closed by columns 3 to 7.
+    Iso2022,
+    Complete,
+}
+
+impl Parsable for Filter {
+    fn new(ctx: &Context, byte: u8) -> Result<Self, Error> {
+        if !Self::supports(ctx, byte) {
+            err!("Byte {:#04X} does not start a filtered sequence", byte);
+        }
+
+        Ok(Filter::Parameter)
+    }
+
+    fn supports(_ctx: &Context, byte: u8) -> bool {
+        byte == SEP || byte == SS3
+    }
+
+    fn consume(&mut self, _ctx: &Context, byte: u8) -> Result<Self, Error> {
+        match self {
+            Filter::Parameter if (0x20..=0x7F).contains(&byte) => Ok(Filter::Complete),
+            Filter::Iso2022 if (0x20..=0x2F).contains(&byte) => Ok(Filter::Iso2022),
+            Filter::Iso2022 if (0x30..=0x7F).contains(&byte) => Ok(Filter::Complete),
+            _ => err!(
+                "Filtered sequence {:?} does not accept the byte {:#04X}",
+                self,
+                byte
+            ),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        matches!(self, Filter::Complete)
+    }
 }
 
 #[derive(Eq, PartialEq, Debug)]
@@ -698,10 +933,15 @@ enum Sequence {
     RecordSeparator,
     ClearScreen,
     SubSection(Option<u8>, Option<u8>),
+    /// `US 2/3 ...`, either a DRCS header or the start of a shape transfer
+    Drcs(Drcs),
     Repeat(Option<u8>),
     Beep,
     VisibleCursor(bool),
     ErrorCharacter,
+    /// `CAN`, fills the rest of the row with spaces without moving the cursor
+    CancelRow,
+    Filtered(Filter),
 }
 
 impl Parsable for Sequence {
@@ -744,10 +984,16 @@ impl Parsable for Sequence {
                     Sequence::SubSection(None, None)
                 } else if byte == REP {
                     Sequence::Repeat(None)
-                } else if byte == 0x00 {
-                    // NUL is a padding character, no action (p99)
+                } else if byte == CAN {
+                    // fills the row from the cursor with spaces (p96)
+                    Sequence::CancelRow
+                } else if Filter::supports(ctx, byte) {
+                    // SEP X and SS3 X are dropped by the screen module (p99)
+                    Sequence::Filtered(Filter::new(ctx, byte)?)
+                } else if byte == NUL {
+                    // NUL is a padding character, no action (p98)
                     Sequence::Incomplete
-                } else if byte == 0x1A {
+                } else if byte == SUB {
                     // SUB displays the error symbol (p99)
                     Sequence::ErrorCharacter
                 } else if byte == BEEP {
@@ -778,12 +1024,17 @@ impl Parsable for Sequence {
             Sequence::SimpleCharacter(simple_character) => {
                 Sequence::SimpleCharacter(simple_character.consume(ctx, byte)?)
             }
+            Sequence::SubSection(None, None) if byte == drcs::DOWNLOAD => {
+                Sequence::Drcs(Drcs::Incomplete)
+            }
+            Sequence::Drcs(command) => Sequence::Drcs(command.consume(ctx, byte)?),
             Sequence::SubSection(None, None) if (0x40..=0x7F).contains(&byte) => {
                 Sequence::SubSection(Some(byte - 0x40), None)
             }
             Sequence::SubSection(Some(x), None) if (0x40..=0x7F).contains(&byte) => {
                 Sequence::SubSection(Some(*x), Some(byte - 0x40))
             }
+            Sequence::Filtered(filter) => Sequence::Filtered(filter.consume(ctx, byte)?),
             Sequence::Repeat(None) => {
                 if (0x40..=0x7F).contains(&byte) {
                     Sequence::Repeat(Some(byte - 0x40))
@@ -816,7 +1067,9 @@ impl Parsable for Sequence {
             Sequence::SimpleCharacter(simple_character) => simple_character.is_complete(),
             Sequence::SubSection(Some(_), Some(_)) => true,
             Sequence::SubSection(_, _) => false,
+            Sequence::Drcs(command) => command.is_complete(),
             Sequence::Repeat(None) => false,
+            Sequence::Filtered(filter) => filter.is_complete(),
             _ => true,
         }
     }
@@ -862,6 +1115,10 @@ impl PendingAttributes {
 #[derive(Copy, Clone)]
 pub struct Attributes {
     pub character_set: CharacterSet,
+    /// set when the invoked character set was associated with its DRCS set at
+    /// the time the cell was written, the content then being a character code
+    /// to look up in [`Context::drcs`]
+    pub drcs: bool,
     pub background: u8,
     pub foreground: u8,
     pub underline: bool, //+ caractère disjoint en mode semi-graphique
@@ -876,6 +1133,7 @@ impl Default for Attributes {
     fn default() -> Self {
         Self {
             character_set: CharacterSet::G0,
+            drcs: false,
             background: BLACK,
             foreground: WHITE,
             underline: false,
@@ -1049,6 +1307,11 @@ pub struct Grid {
     width: usize,
     height: usize,
     data: Vec<Cell>,
+    /// The service row 0 is not part of the page memory: it never scrolls, the
+    /// page functions do not reach it and clearing the screen leaves it alone.
+    ///
+    /// Documented on pages 32, 33 and 95.
+    service_row: Vec<Cell>,
 }
 
 impl Grid {
@@ -1060,66 +1323,75 @@ impl Grid {
             width,
             height,
             data: vec![Cell::delimiter(BLACK); width * height],
+            service_row: vec![Cell::delimiter(BLACK); width],
         }
     }
 
-    pub fn cell(&self, x: u8, y: u8) -> &Cell {
-        assert!(
-            x >= 1 && x <= self.width as u8,
-            "Invalid x coordinate {}",
-            x
-        );
-        assert!(
-            y >= 1 && y <= self.height as u8,
-            "Invalid y coordinate {}",
-            y
-        );
-
-        &self.data[(y as usize - 1) * self.width + x as usize - 1]
+    /// Cells of the row the given coordinate belongs to, the service row 0
+    /// being held separately from the page memory
+    fn row(&self, y: u8) -> &[Cell] {
+        if y == 0 {
+            &self.service_row
+        } else {
+            let start = (y as usize - 1) * self.width;
+            &self.data[start..start + self.width]
+        }
     }
 
-    pub fn previous_cell(&self, x: u8, y: u8) -> Option<&Cell> {
-        assert!(
-            x >= 1 && x <= self.width as u8,
-            "Invalid x coordinate {}",
-            x
-        );
-        assert!(
-            y >= 1 && y <= self.height as u8,
-            "Invalid y coordinate {}",
-            y
-        );
+    fn row_mut(&mut self, y: u8) -> &mut [Cell] {
+        if y == 0 {
+            &mut self.service_row
+        } else {
+            let start = (y as usize - 1) * self.width;
+            &mut self.data[start..start + self.width]
+        }
+    }
 
-        let offset = (y as usize - 1) * self.width + x as usize - 1;
-        if offset == 0 {
+    /// Cell at the given coordinate, row 0 being the service row.
+    pub fn cell(&self, x: u8, y: u8) -> &Cell {
+        self.check_coordinates(x, y);
+
+        &self.row(y)[x as usize - 1]
+    }
+
+    /// Cell written just before the given coordinate, used by the repetition
+    /// code. There is none at the very beginning of a row 0 or of the page.
+    pub fn previous_cell(&self, x: u8, y: u8) -> Option<&Cell> {
+        self.check_coordinates(x, y);
+
+        if x > 1 {
+            return Some(&self.row(y)[x as usize - 2]);
+        }
+
+        //the service row is not continuous with the page
+        if y <= 1 {
             None
         } else {
-            Some(&self.data[offset - 1])
+            Some(&self.row(y - 1)[self.width - 1])
         }
     }
 
     pub fn cell_opt(&self, x: u8, y: u8) -> Option<&Cell> {
-        if x == 0 || y == 0 || x > self.width as u8 || y > self.height as u8 {
+        if x == 0 || x > self.width as u8 || y > self.height as u8 {
             return None;
         }
 
-        self.data
-            .get((y as usize - 1) * self.width + x as usize - 1)
+        self.row(y).get(x as usize - 1)
     }
 
     fn cell_mut(&mut self, x: u8, y: u8) -> &mut Cell {
+        self.check_coordinates(x, y);
+
+        &mut self.row_mut(y)[x as usize - 1]
+    }
+
+    fn check_coordinates(&self, x: u8, y: u8) {
         assert!(
             x >= 1 && x <= self.width as u8,
             "Invalid x coordinate {}",
             x
         );
-        assert!(
-            y >= 1 && y <= self.height as u8,
-            "Invalid y coordinate {}",
-            y
-        );
-
-        &mut self.data[(y as usize - 1) * self.width + x as usize - 1]
+        assert!(y <= self.height as u8, "Invalid y coordinate {}", y);
     }
 
     fn reset(&mut self) {
@@ -1232,19 +1504,24 @@ impl Grid {
     }
 
     fn recalculate_row_attributes(&mut self, x: u8, y: u8) {
-        let start = (y as usize - 1) * self.width + x as usize - 1;
-        let end = start + self.width - x as usize;
+        let start = x as usize - 1;
 
         let mut attributes = if let Some(previous) = self.cell_opt(x - 1, y) {
             previous.attributes
         } else {
+            //at the beginning of a row there is no zone to inherit from: a
+            //delimiter carries the serial attributes it has just validated,
+            //anything else starts with the default ones (p93)
             let cell = self.cell_mut(x, y);
-            cell.attributes.reset_zone_attributes();
+
+            if !cell.is_delimiter {
+                cell.attributes.reset_zone_attributes();
+            }
 
             cell.attributes
         };
 
-        for cell in &mut self.data[start..=end] {
+        for cell in &mut self.row_mut(y)[start..] {
             if cell.content == '\0' {
                 cell.reset();
                 attributes.reset_zone_attributes();
@@ -1292,8 +1569,26 @@ pub struct Context {
     pub screen_mask: bool,
     pub insert: bool,
 
+    /// Working modes of the keyboard, all off in the standard state the
+    /// terminal powers up in (p110 and p141)
+    pub keyboard_extended: bool,
+    pub keyboard_cursor_keys_c0: bool,
+    /// Lowercase keyboard, uppercase when off (p143)
+    pub keyboard_lowercase: bool,
+
     pub grid: Grid,
     pub pending_attributes: PendingAttributes,
+
+    /// Shapes downloaded in the G'0 and G'1 character sets
+    pub drcs_g0: DrcsShapes,
+    pub drcs_g1: DrcsShapes,
+    /// Whether G0 and G1 are currently associated with their DRCS set instead
+    /// of the base alphanumeric and semi-graphic sets
+    pub drcs_g0_associated: bool,
+    pub drcs_g1_associated: bool,
+    /// Set the next downloaded shapes go to, G'0 by default
+    drcs_header: DrcsSet,
+
     saved_state_for_row_zero: Option<SavedState>,
 
     response: Vec<u8>,
@@ -1325,8 +1620,19 @@ impl Context {
             screen_mask: true,
             insert: false,
 
+            keyboard_extended: false,
+            keyboard_cursor_keys_c0: false,
+            keyboard_lowercase: false,
+
             grid: Grid::new(40, 24),
             pending_attributes: PendingAttributes::default(),
+
+            drcs_g0: DrcsShapes::default(),
+            drcs_g1: DrcsShapes::default(),
+            drcs_g0_associated: false,
+            drcs_g1_associated: false,
+            drcs_header: DrcsSet::G0,
+
             saved_state_for_row_zero: None,
 
             response: Vec::new(),
@@ -1335,22 +1641,22 @@ impl Context {
     }
 
     fn consume(&mut self, sequence: &Sequence) -> Result<(), Error> {
-        if self.ignore_sequences
-            && !matches!(
-                sequence,
-                Sequence::Escaped(EscapedSequence::Ignore(Some(false)))
-            )
-        {
-            return Ok(());
-        }
-
         match sequence {
             Sequence::Incomplete => {}
+            Sequence::Filtered(_) => {}
+            Sequence::CancelRow => self.fill_with_spaces_to_eol(),
+            //the header only selects the set the next shapes go to, the
+            //transfer itself is driven by the parser
+            Sequence::Drcs(Drcs::SetHeader(set)) => self.drcs_header = *set,
+            Sequence::Drcs(_) => {}
             Sequence::Escaped(esc) => match esc {
                 EscapedSequence::Background(color) => {
                     self.pending_attributes.set_background(*color)
                 }
                 EscapedSequence::Foreground(color) => self.attributes.foreground = *color,
+                //CSI functions are not available in row 0, the sequence is simply
+                //consumed and has no effect (p95)
+                EscapedSequence::Csi(_) if self.cursor_y == 0 => {}
                 EscapedSequence::Csi(csi) => match csi {
                     //these four sequences do not support wrapping and the cursor will just
                     //stop moving when it reaches the border of the screen (p94 and 95)
@@ -1371,7 +1677,6 @@ impl Context {
                     }
                     //todo: check if attributes and pending attributes are reset?
                     Csi::ClearRow => self.grid.clear_row(self.cursor_y),
-                    Csi::InsertSpacesFromCursorToEol => self.fill_with_spaces_to_eol(),
                     Csi::ClearFromCursorToEos => {
                         self.grid.clear_after(self.cursor_x, self.cursor_y)
                     }
@@ -1407,26 +1712,24 @@ impl Context {
                     Csi::EndInsert => self.insert = false,
                     _ => err!("Received incomplete CSI sequence {:?}", csi),
                 },
+                //size and background inversion are unusable in semi-graphic mode and the
+                //terminal does not take their sequences into account (p91)
                 EscapedSequence::NormalSize
                 | EscapedSequence::DoubleSize
                 | EscapedSequence::DoubleHeight
                 | EscapedSequence::DoubleWidth
                 | EscapedSequence::Invert(_)
-                    if self.attributes.character_set == CharacterSet::G1 =>
-                {
-                    err!("Changing invert and character size while in G1 is not supported");
-                }
+                    if self.attributes.character_set == CharacterSet::G1 => {}
                 EscapedSequence::Blink(blink) => self.attributes.blinking = *blink,
                 EscapedSequence::Invert(invert) => self.attributes.invert = *invert,
                 EscapedSequence::NormalSize => {
                     self.attributes.double_height = false;
                     self.attributes.double_width = false;
                 }
+                //the Minitel does not take double size and double height sequences into
+                //account while the current position is in row 0 or 1 (p93)
                 EscapedSequence::DoubleHeight | EscapedSequence::DoubleSize
-                    if self.cursor_y <= 1 =>
-                {
-                    err!("Tried to set double height or double size while in row 0 or 1");
-                }
+                    if self.cursor_y <= 1 => {}
                 EscapedSequence::DoubleHeight => self.attributes.double_height = true,
                 EscapedSequence::DoubleWidth => self.attributes.double_width = true,
                 EscapedSequence::DoubleSize => {
@@ -1437,23 +1740,85 @@ impl Context {
                     self.pending_attributes.set_underline(*underline)
                 }
                 EscapedSequence::Mask(mask) => self.pending_attributes.set_mask(*mask),
-                EscapedSequence::Ignore(Some(ignore)) => self.ignore_sequences = *ignore,
-                EscapedSequence::Protocol(pro) => match pro {
-                    //todo: impl missing sequences
-                    Protocol::Reset => *self = Self::new(self.display_component),
-                    Protocol::RequestSpeed => {}
-                    Protocol::SetSpeed(_) => {}
-                    //todo: not actually parse this but the response
-                    Protocol::Scroll(scroll) => {
-                        if *scroll {
-                            self.page_mode = PageMode::Scroll;
-                        } else {
-                            self.page_mode = PageMode::Page;
-                        }
-                    }
-                    Protocol::Sleep(_) => {}
-                    _ => err!("Received incomplete protocol sequence {:?}", pro),
-                },
+                //associating a set keeps the active attributes
+                EscapedSequence::Associate(CharacterSet::G0, drcs) => {
+                    self.drcs_g0_associated = *drcs
+                }
+                EscapedSequence::Associate(CharacterSet::G1, drcs) => {
+                    self.drcs_g1_associated = *drcs
+                }
+                EscapedSequence::StartTransparency => self.ignore_sequences = true,
+                EscapedSequence::StopTransparency => self.ignore_sequences = false,
+                EscapedSequence::Filtered(_) => {}
+                //only the commands affecting the screen module are acted upon, the
+                //others drive the modem, the socket or the keyboard and are left
+                //to the terminal (p134)
+                EscapedSequence::Protocol(pro) if pro.matches(&[RESET]) => {
+                    let display_component = self.display_component;
+                    *self = Self::new(display_component);
+
+                    //the reset is acknowledged towards every module (p145)
+                    self.response.extend_from_slice(&[SEP, 0x5E]);
+                }
+                //status requests are answered by the terminal itself (p143 and p146)
+                EscapedSequence::Protocol(pro) if pro.matches(&[STATE_REQUEST]) => {
+                    self.answer_functional_status()
+                }
+                EscapedSequence::Protocol(pro) if pro.matches(&[REQ_STATUS_TERMINAL]) => {
+                    self.response
+                        .extend_from_slice(&[ESC, PRO2, RESP_STATUS_TERMINAL, 0]);
+                }
+                //keyboard working modes and their status (p141 and p142)
+                EscapedSequence::Protocol(pro)
+                    if pro.matches(&[START, module::KEYBOARD_RECEIVER, ETEN])
+                        || pro.matches(&[STOP, module::KEYBOARD_RECEIVER, ETEN]) =>
+                {
+                    self.keyboard_extended = pro.matches(&[START, module::KEYBOARD_RECEIVER, ETEN]);
+                    self.answer_keyboard_status();
+                }
+                EscapedSequence::Protocol(pro)
+                    if pro.matches(&[START, module::KEYBOARD_RECEIVER, C0])
+                        || pro.matches(&[STOP, module::KEYBOARD_RECEIVER, C0]) =>
+                {
+                    self.keyboard_cursor_keys_c0 =
+                        pro.matches(&[START, module::KEYBOARD_RECEIVER, C0]);
+                    self.answer_keyboard_status();
+                }
+                EscapedSequence::Protocol(pro)
+                    if pro.matches(&[STATE_REQUEST, module::KEYBOARD_RECEIVER]) =>
+                {
+                    self.answer_keyboard_status();
+                }
+                EscapedSequence::Protocol(pro)
+                    if pro.matches(&[START, LOWERCASE]) || pro.matches(&[STOP, LOWERCASE]) =>
+                {
+                    self.keyboard_lowercase = pro.matches(&[START, LOWERCASE]);
+                    self.answer_functional_status();
+                }
+                EscapedSequence::Protocol(pro)
+                    if pro.matches(&[START, SCROLL]) || pro.matches(&[STOP, SCROLL]) =>
+                {
+                    self.page_mode = if pro.matches(&[START, SCROLL]) {
+                        PageMode::Scroll
+                    } else {
+                        PageMode::Page
+                    };
+
+                    //working mode commands are acknowledged by the status of
+                    //every working mode (p143)
+                    self.answer_functional_status();
+                }
+                //switching to the mixed mode goes to 80 columns and to scrolling
+                //mode, switching back to videotex returns to 40 columns (p143, p144)
+                EscapedSequence::Protocol(pro) if pro.matches(&MIXTE1) => {
+                    self.set_screen_format(80);
+                    self.page_mode = PageMode::Scroll;
+                }
+                EscapedSequence::Protocol(pro) if pro.matches(&MIXTE2) => {
+                    self.set_screen_format(40);
+                    self.page_mode = PageMode::Page;
+                }
+                EscapedSequence::Protocol(_) => {}
                 EscapedSequence::GetCursorPosition => {
                     self.response.push(US);
                     self.response.push(0x40 + self.cursor_y);
@@ -1652,7 +2017,15 @@ impl Context {
     }
 
     fn print(&mut self, character: char) -> Result<(), Error> {
-        if self.insert {
+        //record whether the invoked set is currently associated with its
+        //downloaded set, so the cell can be rendered from the right shape
+        self.attributes.drcs = match self.attributes.character_set {
+            CharacterSet::G0 => self.drcs_g0_associated,
+            CharacterSet::G1 => self.drcs_g1_associated,
+        };
+
+        //the page functions, insertion included, are not available in row 0 (p95)
+        if self.insert && self.cursor_y > 0 {
             let width = if self.attributes.double_width { 2 } else { 1 };
             self.grid
                 .insert_after(width, self.cursor_x, self.cursor_y, self.attributes);
@@ -1693,6 +2066,66 @@ impl Context {
         self.move_cursor_x(amount, true)
     }
 
+    /// Answers a working mode command or request with the status byte holding
+    /// the state of every working mode of the modules (p143).
+    fn answer_functional_status(&mut self) {
+        let mut status = 0;
+
+        if matches!(self.page_mode, PageMode::Scroll) {
+            status |= STATUS_SCROLL;
+        }
+
+        if self.screen_width == 80 {
+            status |= STATUS_EIGHTY_COLUMNS;
+        }
+
+        if self.keyboard_lowercase {
+            status |= STATUS_LOWERCASE;
+        }
+
+        self.response
+            .extend_from_slice(&[ESC, PRO2, STATE_RESPONSE, status]);
+    }
+
+    /// Answers a keyboard command or request with the keyboard status byte (p142).
+    fn answer_keyboard_status(&mut self) {
+        let mut status = 0;
+
+        if self.keyboard_extended {
+            status |= 0b0000_0001;
+        }
+
+        if self.keyboard_cursor_keys_c0 {
+            status |= 0b0000_0100;
+        }
+
+        self.response.extend_from_slice(&[
+            ESC,
+            PRO3,
+            STATE_RESPONSE,
+            module::KEYBOARD_RECEIVER,
+            status,
+        ]);
+    }
+
+    /// Switches between the 40 column videotex format and the 80 column mixed
+    /// mode format. Changing the format clears the screen and brings the cursor
+    /// back to the first position.
+    ///
+    /// Documented on pages 144 and 146.
+    fn set_screen_format(&mut self, width: u8) {
+        if self.screen_width == width {
+            return;
+        }
+
+        self.screen_width = width;
+        self.grid = Grid::new(width, self.screen_height);
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.saved_state_for_row_zero = None;
+        self.reset_attributes();
+    }
+
     fn reset_screen(&mut self) {
         self.grid.reset();
         self.attributes.reset();
@@ -1720,9 +2153,23 @@ impl Context {
     }
 }
 
+/// Tracks how much of an end of transparency sequence has been received while
+/// the screen module is in transparent mode.
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+enum Transparency {
+    None,
+    Escaped,
+    /// `ESC 2/5` received, `4/0` ends transparency
+    Percent,
+    /// `ESC 2/F` received, `3/F` ends transparency
+    Slash,
+}
+
 pub struct Parser {
     ctx: Context,
     sequence: Sequence,
+    transparency: Transparency,
+    download: Option<DrcsDownload>,
 }
 
 impl Parser {
@@ -1730,6 +2177,8 @@ impl Parser {
         Self {
             ctx: Context::new(display_component),
             sequence: Sequence::Incomplete,
+            transparency: Transparency::None,
+            download: None,
         }
     }
 
@@ -1753,40 +2202,112 @@ impl Parser {
         mem::replace(&mut self.ctx.beep, false)
     }
 
+    /// Consumes one byte of the stream sent to the terminal.
+    ///
+    /// Like the screen module of a real Minitel this never stops on a sequence it
+    /// does not understand: it drops it and resynchronises (p99). The `strict`
+    /// feature turns those diagnostics into errors to help debug a stream, the
+    /// sequences documented as filtered out stay silent in both cases.
     pub fn consume(&mut self, byte: u8) -> Result<(), Error> {
-        let mut result = || {
-            self.sequence = self.sequence.consume(&self.ctx, byte)?;
+        //no code is interpreted in transparent mode and there is no
+        //resynchronisation on columns 0 and 1 either (p99)
+        if self.ctx.ignore_sequences {
+            self.consume_transparent(byte);
+            return Ok(());
+        }
 
-            if self.sequence.is_complete() {
-                let complete_sequence = mem::replace(&mut self.sequence, Sequence::Incomplete);
-                self.ctx.consume(&complete_sequence)?;
+        //a shape download only ends on the next US command, every other byte
+        //belongs to the shapes being transferred (Minitel 2, p37)
+        if self.download.is_some() {
+            if byte != US {
+                let shapes = match self.download.as_ref().expect("download in progress").set {
+                    DrcsSet::G0 => &mut self.ctx.drcs_g0,
+                    DrcsSet::G1 => &mut self.ctx.drcs_g1,
+                };
+
+                self.download
+                    .as_mut()
+                    .expect("download in progress")
+                    .consume(byte, shapes);
+
+                return Ok(());
             }
 
-            Ok(())
+            self.end_download();
+        }
+
+        //NUL is a padding character that may appear at any moment, including in the
+        //middle of an escape, single shot or repetition sequence (p98)
+        if byte == NUL && self.sequence != Sequence::Incomplete {
+            return Ok(());
+        }
+
+        //a C0 code received before the current sequence is complete makes the screen
+        //module drop it and interpret that code normally (p99)
+        if byte < 0x20 && byte != NUL && self.sequence != Sequence::Incomplete {
+            self.sequence = Sequence::Incomplete;
+        }
+
+        let result = self.step(byte);
+
+        if let Err(err) = result {
+            self.sequence = Sequence::Incomplete;
+
+            if cfg!(feature = "strict") {
+                return Err(err);
+            }
+
+            //todo: use logging library
+            eprintln!("{}", err);
+        }
+
+        Ok(())
+    }
+
+    fn step(&mut self, byte: u8) -> Result<(), Error> {
+        self.sequence = self.sequence.consume(&self.ctx, byte)?;
+
+        if self.sequence.is_complete() {
+            let complete_sequence = mem::replace(&mut self.sequence, Sequence::Incomplete);
+            self.ctx.consume(&complete_sequence)?;
+
+            //US 2/3 Y hands the following bytes over to the shape downloader
+            if let Sequence::Drcs(Drcs::Transfer(code)) = complete_sequence {
+                self.download = Some(DrcsDownload::new(self.ctx.drcs_header, code));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Ends a shape download, the shape being read staying filled with the
+    /// background colour where its pixels are missing.
+    fn end_download(&mut self) {
+        let Some(mut download) = self.download.take() else {
+            return;
         };
 
-        if cfg!(feature = "strict") {
-            result().or_else(|err| {
-                if self.sequence != Sequence::Incomplete && byte < 0x20 && byte != 0x00 {
-                    self.sequence = Sequence::Incomplete;
-                    self.consume(byte)
-                } else {
-                    Err(err)
-                }
-            })
-        } else {
-            if let Err(err) = result() {
-                if self.sequence != Sequence::Incomplete && byte < 0x20 && byte != 0x00 {
-                    self.sequence = Sequence::Incomplete;
-                    return self.consume(byte);
-                }
+        let shapes = match download.set {
+            DrcsSet::G0 => &mut self.ctx.drcs_g0,
+            DrcsSet::G1 => &mut self.ctx.drcs_g1,
+        };
 
-                //todo: use logging library
-                eprintln!("{}", err);
+        download.flush(shapes);
+    }
+
+    /// Looks for `ESC 2/5 4/0` or `ESC 2/F 3/F`, the only two sequences ending the
+    /// screen transparency, and drops everything else (p99).
+    fn consume_transparent(&mut self, byte: u8) {
+        self.transparency = match (self.transparency, byte) {
+            (Transparency::Escaped, 0x25) => Transparency::Percent,
+            (Transparency::Escaped, 0x2F) => Transparency::Slash,
+            (Transparency::Percent, 0x40) | (Transparency::Slash, 0x3F) => {
+                self.ctx.ignore_sequences = false;
+                Transparency::None
             }
-
-            Ok(())
-        }
+            (_, ESC) => Transparency::Escaped,
+            _ => Transparency::None,
+        };
     }
 }
 
@@ -2474,8 +2995,7 @@ mod tests {
         parser.ctx.attributes.background = BLUE;
         parser.ctx.attributes.foreground = GREEN;
 
-        parser.consume(ESC).unwrap();
-        parser.consume(CSI).unwrap();
+        //CAN is a C0 code of its own, it is not introduced by CSI (p96)
         parser.consume(CAN).unwrap();
 
         assert_eq!(parser.ctx.cursor_x, 3);
@@ -2646,26 +3166,22 @@ mod tests {
     }
 
     #[test]
-    fn test_g1_size_and_invert_sequences_return_errors() {
+    fn test_g1_size_and_invert_sequences_are_ignored() {
         let mut ctx = Context::new(DisplayComponent::VGP2);
         ctx.attributes.character_set = CharacterSet::G1;
 
-        assert_err!(
-            ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleWidth)),
-            "Changing invert and character size while in G1 is not supported"
-        );
-        assert_err!(
-            ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleHeight)),
-            "Changing invert and character size while in G1 is not supported"
-        );
-        assert_err!(
-            ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleSize)),
-            "Changing invert and character size while in G1 is not supported"
-        );
-        assert_err!(
-            ctx.consume(&Sequence::Escaped(EscapedSequence::Invert(true))),
-            "Changing invert and character size while in G1 is not supported"
-        );
+        for sequence in [
+            EscapedSequence::DoubleWidth,
+            EscapedSequence::DoubleHeight,
+            EscapedSequence::DoubleSize,
+            EscapedSequence::Invert(true),
+        ] {
+            assert_eq!(ctx.consume(&Sequence::Escaped(sequence)), Ok(()));
+        }
+
+        assert!(!ctx.attributes.double_width);
+        assert!(!ctx.attributes.double_height);
+        assert!(!ctx.attributes.invert);
     }
 
     #[test]
@@ -2679,47 +3195,64 @@ mod tests {
     }
 
     #[test]
-    fn test_double_size_in_row_one_returns_errors() {
+    fn test_double_size_in_row_one_is_ignored() {
         let mut ctx = Context::new(DisplayComponent::VGP2);
         ctx.cursor_y = 1;
 
-        assert_err!(
+        assert_eq!(
             ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleHeight)),
-            "Tried to set double height or double size while in row 0 or 1"
+            Ok(())
         );
-        assert_err!(
+        assert_eq!(
             ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleSize)),
-            "Tried to set double height or double size while in row 0 or 1"
+            Ok(())
         );
+
+        assert!(!ctx.attributes.double_height);
+        assert!(!ctx.attributes.double_width);
+
+        //but they apply from row 2 onwards
+        ctx.cursor_y = 2;
+        assert_eq!(
+            ctx.consume(&Sequence::Escaped(EscapedSequence::DoubleSize)),
+            Ok(())
+        );
+        assert!(ctx.attributes.double_height);
+        assert!(ctx.attributes.double_width);
     }
 
     #[cfg(not(feature = "strict"))]
     #[test]
-    fn test_parser_non_strict_logs_and_continues_after_semantic_error() {
+    fn test_parser_non_strict_logs_and_continues_after_invalid_sequence() {
         let mut parser = Parser::new(DisplayComponent::VGP2);
-        parser.ctx.attributes.character_set = CharacterSet::G1;
 
-        assert_eq!(parser.consume(ESC), Ok(()));
-        assert_eq!(parser.consume(DOUBLE_WIDTH), Ok(()));
-        assert_eq!(parser.consume(SI), Ok(()));
+        //REP expects a count in columns 4 to 7 (p98)
+        assert_eq!(parser.consume(REP), Ok(()));
+        assert_eq!(parser.consume(0x20), Ok(()));
         assert_eq!(parser.consume(b'A'), Ok(()));
 
         assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
         assert_eq!(parser.ctx.cursor_x, 2);
-        assert_eq!(parser.ctx.attributes.character_set, CharacterSet::G0);
     }
 
     #[cfg(feature = "strict")]
     #[test]
-    fn test_parser_strict_returns_semantic_error() {
+    fn test_parser_strict_returns_invalid_sequence_error() {
         let mut parser = Parser::new(DisplayComponent::VGP2);
-        parser.ctx.attributes.character_set = CharacterSet::G1;
 
-        assert_eq!(parser.consume(ESC), Ok(()));
+        assert_eq!(parser.consume(REP), Ok(()));
         assert_err!(
-            parser.consume(DOUBLE_WIDTH),
-            "Changing invert and character size while in G1 is not supported"
+            parser.consume(0x20),
+            "Repeat sequence expects a number between 0x40 and 0x7F, got 0x20"
         );
+
+        //sequences the specification documents as filtered out stay silent even
+        //in strict mode
+        assert_eq!(parser.consume(SEP), Ok(()));
+        assert_eq!(parser.consume(0x41), Ok(()));
+        assert_eq!(parser.consume(SS3), Ok(()));
+        assert_eq!(parser.consume(0x41), Ok(()));
+        assert_eq!(parser.ctx.cursor_x, 1);
     }
 
     #[test]
@@ -2779,5 +3312,467 @@ mod tests {
         // SUB should display the error symbol (0x7F) and advance cursor
         assert_eq!(parser.ctx().grid.cell(1, 1).content, '\u{7F}');
         assert_eq!(parser.ctx().cursor_x, 2);
+    }
+
+    #[test]
+    fn test_nul_is_ignored_inside_sequences() {
+        //NUL may appear at any moment, including inside an escape, single shot
+        //or repetition sequence (p98)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, NUL, FOREGROUND + RED, SS2, NUL, ACUTE, b'e'] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'é');
+        assert_eq!(parser.ctx.grid.cell(1, 1).attributes.foreground, RED);
+
+        for byte in [REP, NUL, 0x42] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.grid.cell(3, 1).content, 'é');
+        assert_eq!(parser.ctx.cursor_x, 4);
+    }
+
+    #[test]
+    fn test_sep_and_ss3_sequences_are_filtered() {
+        //SEP X and SS3 X are ignored by the screen module (p99)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [SEP, 0x41, SS3, 0x42, b'A'] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+        assert_eq!(parser.ctx.cursor_x, 2);
+    }
+
+    #[test]
+    fn test_filtered_escape_sequences_are_ignored() {
+        //ESC 3/5 X, ESC 3/6 X, ESC 3/7 X and the ISO 2022 sequences are filtered (p99)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, 0x35, 0x41, ESC, 0x36, 0x42, ESC, 0x37, 0x43] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        for byte in [ESC, 0x28, 0x20, 0x42] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+        assert_eq!(parser.ctx.cursor_x, 2);
+    }
+
+    #[test]
+    fn test_filtered_sequence_resynchronizes_on_c0() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+        parser.ctx.cursor_x = 5;
+
+        assert_eq!(parser.consume(SEP), Ok(()));
+        assert_eq!(parser.consume(CR), Ok(()));
+
+        assert_eq!(parser.ctx.cursor_x, 1);
+    }
+
+    #[test]
+    fn test_screen_transparency_swallows_everything_until_the_end_sequence() {
+        //ESC 2/5 starts the transparency, ESC 2/5 4/0 ends it (p99)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        assert_eq!(parser.consume(ESC), Ok(()));
+        assert_eq!(parser.consume(0x25), Ok(()));
+        assert!(parser.ctx.ignore_sequences);
+
+        for byte in [b'A', FF, ESC, CSI, 0x32, 0x4A, SS2, 0x41] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.grid.cell(1, 1).is_delimiter);
+        assert_eq!(parser.ctx.cursor_x, 1);
+
+        assert_eq!(parser.consume(ESC), Ok(()));
+        assert_eq!(parser.consume(0x25), Ok(()));
+        assert_eq!(parser.consume(0x40), Ok(()));
+        assert!(!parser.ctx.ignore_sequences);
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+    }
+
+    #[test]
+    fn test_screen_transparency_alternative_end_sequence() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, 0x25, b'B', ESC, 0x2F, 0x3F] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(!parser.ctx.ignore_sequences);
+        assert!(parser.ctx.grid.cell(1, 1).is_delimiter);
+        assert_eq!(parser.ctx.cursor_x, 1);
+    }
+
+    #[test]
+    fn test_zone_attributes_survive_at_the_beginning_of_a_row() {
+        //the serial attributes are validated by the space following their
+        //sequence, and that delimiter defines the zone for what comes after
+        //it, including when it sits in the first column (p93)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, START_UNDERLINE, b' ', b'A', b'B'] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.grid.cell(1, 1).is_delimiter);
+
+        for column in 1..=3 {
+            assert!(
+                parser.ctx.grid.cell(column, 1).attributes.underline,
+                "column {} should be underlined",
+                column
+            );
+        }
+
+        //the same holds for the background colour
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, BACKGROUND + BLUE, b' ', b'A'] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.grid.cell(1, 1).attributes.background, BLUE);
+        assert_eq!(parser.ctx.grid.cell(2, 1).attributes.background, BLUE);
+    }
+
+    #[test]
+    fn test_writing_in_the_service_row() {
+        //row 0 is only reachable through US 4/0 X/Y (p97) and holds its own cells
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [US, 0x40, 0x41] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_y, 0);
+
+        for byte in [b'S', b'E', b'R', b'V'] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.grid.cell(1, 0).content, 'S');
+        assert_eq!(parser.ctx.grid.cell(4, 0).content, 'V');
+        assert_eq!(parser.ctx.cursor_x, 5);
+
+        //the page itself is left untouched
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, ' ');
+
+        //leaving row 0 restores the previous position
+        assert_eq!(parser.consume(LF), Ok(()));
+        assert_eq!(parser.ctx.cursor_y, 1);
+        assert_eq!(parser.ctx.cursor_x, 1);
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+
+        //and clearing the screen does not erase the service row
+        assert_eq!(parser.consume(FF), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, ' ');
+        assert_eq!(parser.ctx.grid.cell(1, 0).content, 'S');
+    }
+
+    #[test]
+    fn test_repeat_in_the_service_row() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [US, 0x40, 0x41, b'-', REP, 0x43] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        for column in 1..=4 {
+            assert_eq!(parser.ctx.grid.cell(column, 0).content, '-');
+        }
+
+        assert_eq!(parser.ctx.cursor_x, 5);
+    }
+
+    #[test]
+    fn test_drcs_download_follows_the_specification_example() {
+        //worked example of the Minitel 2 specification page 38: the shape
+        //4/4 4/3 6/0 5/0 4/4 4/1 4/0 6/8 5/1 4/4 5/0 6/8 4/4 4/X downloaded at
+        //code 5/3 of G'1
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        //US 2/3 2/0 2/0 2/0 4/3 4/9 selects G'1
+        for byte in [US, 0x23, 0x20, 0x20, 0x20, 0x43, 0x49] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.drcs_header, DrcsSet::G1);
+
+        //US 2/3 5/3 3/0 <shape>
+        for byte in [US, 0x23, 0x53, 0x30] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        let shape = [
+            0x44, 0x43, 0x60, 0x50, 0x44, 0x41, 0x40, 0x68, 0x51, 0x44, 0x50, 0x68, 0x44, 0x40,
+        ];
+
+        for byte in shape {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        //any other US command ends the download
+        for byte in [US, 0x41, 0x41] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        let rows = parser
+            .ctx
+            .drcs_g1
+            .shape(0x53)
+            .expect("the shape was downloaded");
+
+        //the six low bits of each byte are concatenated from the top left corner
+        let mut bits = String::new();
+        for byte in shape {
+            for offset in (0..6).rev() {
+                bits.push(if byte >> offset & 1 == 1 { '1' } else { '0' });
+            }
+        }
+
+        for (index, row) in rows.iter().enumerate() {
+            let expected = u8::from_str_radix(&bits[index * 8..index * 8 + 8], 2).unwrap();
+            assert_eq!(*row, expected, "row {}", index + 1);
+        }
+
+        //G'0 was left untouched
+        assert_eq!(parser.ctx.drcs_g0.shape(0x53), Some(&[0; 10]));
+    }
+
+    #[test]
+    fn test_drcs_shapes_go_to_consecutive_codes() {
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        //default header is G'0, two shapes transferred from code 2/1
+        for byte in [US, 0x23, 0x21] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        //two shapes left incomplete, data bytes run from 4/0 to 7/F
+        for byte in [0x30, 0x7F, 0x7F] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        for byte in [0x30, 0x40, 0x7F] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        //leaving the download completes the shape being read with background
+        for byte in [US, 0x41, 0x41] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        //0x7F carries six set bits, concatenated from the top left corner
+        let first = parser.ctx.drcs_g0.shape(0x21).unwrap();
+        assert_eq!(first[0], 0b1111_1111);
+        assert_eq!(first[1], 0b1111_0000);
+        assert_eq!(first[2], 0);
+
+        let second = parser.ctx.drcs_g0.shape(0x22).unwrap();
+        assert_eq!(second[0], 0b0000_0011);
+        assert_eq!(second[1], 0b1111_0000);
+
+        //codes outside 2/1 to 7/E hold no shape
+        assert_eq!(parser.ctx.drcs_g0.shape(0x20), None);
+        assert_eq!(parser.ctx.drcs_g0.shape(0x7F), None);
+    }
+
+    #[test]
+    fn test_drcs_set_association() {
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+
+        //ESC 2/9 2/0 4/3 associates G'1 to G1 (Minitel 2, p34)
+        for byte in [ESC, 0x29, 0x20, 0x43] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.drcs_g1_associated);
+        assert!(!parser.ctx.drcs_g0_associated);
+
+        //a character written in G1 is then marked as a downloaded shape
+        assert_eq!(parser.consume(SO), Ok(()));
+        assert_eq!(parser.consume(0x53), Ok(()));
+        assert!(parser.ctx.grid.cell(1, 1).attributes.drcs);
+
+        //ESC 2/9 6/3 goes back to the base semi-graphic set
+        for byte in [ESC, 0x29, 0x63] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(!parser.ctx.drcs_g1_associated);
+        assert_eq!(parser.consume(0x53), Ok(()));
+        assert!(!parser.ctx.grid.cell(2, 1).attributes.drcs);
+
+        //and ESC 2/8 2/0 4/2 does the same for G0
+        for byte in [ESC, 0x28, 0x20, 0x42] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(parser.ctx.drcs_g0_associated);
+
+        for byte in [ESC, 0x28, 0x40] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert!(!parser.ctx.drcs_g0_associated);
+    }
+
+    #[test]
+    fn test_protocol_commands_are_accepted() {
+        //PRO1, PRO2 and PRO3 only differ by the number of bytes following them (p134)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        let commands: [&[u8]; 8] = [
+            &[ESC, PRO1, RESET],
+            &[ESC, PRO1, ENQROM],
+            &[ESC, PRO1, REQ_STATUS_TERMINAL],
+            &[ESC, PRO2, START, LOWERCASE],
+            &[ESC, PRO2, STOP, PROCEDURE],
+            &[ESC, PRO2, COPY, COPY_FRENCH],
+            &[ESC, PRO3, START, module::KEYBOARD_RECEIVER, ETEN],
+            &[ESC, PRO3, ROUTING_OFF, module::SCREEN_RECEIVER, module::MODEM_SENDER],
+        ];
+
+        for command in commands {
+            for byte in command {
+                assert_eq!(parser.consume(*byte), Ok(()));
+            }
+        }
+
+        assert_eq!(parser.consume(b'A'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, 'A');
+    }
+
+    #[test]
+    fn test_mixed_mode_switches_to_eighty_columns() {
+        //PRO2 MIXTE1 goes to 80 columns and scrolling mode (p143 and p144)
+        let mut parser = Parser::new(DisplayComponent::VGP5);
+        assert_eq!(parser.consume(b'A'), Ok(()));
+
+        for byte in [ESC, PRO2, MIXTE1[0], MIXTE1[1]] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.screen_width, 80);
+        assert_eq!(parser.ctx.page_mode, PageMode::Scroll);
+        assert_eq!(parser.ctx.cursor_x, 1);
+        //changing the format clears the screen (p146)
+        assert_eq!(parser.ctx.grid.cell(1, 1).content, ' ');
+
+        //US can only address 63 columns, past that the CSI form is needed
+        for byte in [ESC, CSI, 0x30, 0x31, 0x3B, 0x38, 0x30, 0x48] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_x, 80);
+        assert_eq!(parser.consume(b'Z'), Ok(()));
+        assert_eq!(parser.ctx.grid.cell(80, 1).content, 'Z');
+
+        for byte in [ESC, PRO2, MIXTE2[0], MIXTE2[1]] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.screen_width, 40);
+        assert_eq!(parser.ctx.page_mode, PageMode::Page);
+    }
+
+    #[test]
+    fn test_protocol_scroll_mode_commands() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        for byte in [ESC, PRO2, START, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.page_mode, PageMode::Scroll);
+
+        for byte in [ESC, PRO2, STOP, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.page_mode, PageMode::Page);
+    }
+
+    #[test]
+    fn test_protocol_commands_are_acknowledged() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        //a working mode command is answered by the status of the modes (p143)
+        for byte in [ESC, PRO2, START, SCROLL] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(
+            parser.take_response(),
+            vec![ESC, PRO2, STATE_RESPONSE, STATUS_SCROLL]
+        );
+
+        //and so is a status request
+        for byte in [ESC, PRO1, STATE_REQUEST] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(
+            parser.take_response(),
+            vec![ESC, PRO2, STATE_RESPONSE, STATUS_SCROLL]
+        );
+
+        //the reset answers SEP 5/E (p145)
+        for byte in [ESC, PRO1, RESET] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.take_response(), vec![SEP, 0x5E]);
+    }
+
+    #[test]
+    fn test_protocol_reset_restores_defaults() {
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+        parser.ctx.cursor_x = 10;
+        parser.ctx.cursor_y = 5;
+        parser.ctx.attributes.foreground = RED;
+
+        for byte in [ESC, PRO1, RESET] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_x, 1);
+        assert_eq!(parser.ctx.cursor_y, 1);
+        assert_eq!(parser.ctx.attributes.foreground, WHITE);
+    }
+
+    #[test]
+    fn test_csi_sequences_are_ignored_in_row_zero() {
+        //CSI functions are not available in row 0 (p95)
+        let mut parser = Parser::new(DisplayComponent::VGP2);
+
+        //US 4/0 4/5 moves to row 0, column 5
+        for byte in [US, 0x40, 0x45] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_y, 0);
+        assert_eq!(parser.ctx.cursor_x, 5);
+
+        for byte in [ESC, CSI, 0x30, 0x35, 0x43] {
+            assert_eq!(parser.consume(byte), Ok(()));
+        }
+
+        assert_eq!(parser.ctx.cursor_y, 0);
+        assert_eq!(parser.ctx.cursor_x, 5);
     }
 }

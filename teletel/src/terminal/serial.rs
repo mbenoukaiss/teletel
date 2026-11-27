@@ -4,7 +4,7 @@ use crate::terminal::{BaudRate, Contextualized, ReadableTerminal, ToTerminal, Wr
 use serial2::{CharSize, FlowControl, Parity, SerialPort, Settings, StopBits};
 use std::io::ErrorKind;
 use std::time::Duration;
-use teletel_protocol::codes::{FF, PRO2, PROG};
+use teletel_protocol::codes::FF;
 use teletel_protocol::parser::{Context, DisplayComponent, Parser};
 
 pub struct SerialTerminal {
@@ -135,7 +135,6 @@ impl SpeedAwareTerminal for SerialTerminal {
 
     fn set_connector_speed(&mut self, baud_rate: BaudRate) -> Result<(), Error> {
         self.read_to_vec()?;
-        self.write(&[PRO2, PROG])?;
         baud_rate.to_terminal(self)?;
         self.flush()?;
 

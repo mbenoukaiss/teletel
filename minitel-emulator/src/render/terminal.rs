@@ -1,8 +1,8 @@
-use crate::config::{EmulatorConfig, SCREEN_COLUMNS, SCREEN_ROWS};
+use crate::config::{EmulatorConfig, SCREEN_COLUMNS, SCREEN_ROWS, SCREEN_TOTAL_ROWS};
 use crate::glyphs::GlyphCache;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
-use teletel_protocol::parser::Context;
+use teletel_protocol::parser::{CharacterSet, Context};
 
 use super::beep::BeepSound;
 use super::debug::DebugState;
@@ -71,6 +71,7 @@ pub(super) fn capture_keyboard_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard_inputs: MessageReader<KeyboardInput>,
     mut transport: ResMut<TransportResource>,
+    terminal: Res<TerminalState>,
 ) {
     // when ctrl is held, debug shortcuts are active, don't send keys to terminal
     let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
@@ -79,6 +80,7 @@ pub(super) fn capture_keyboard_input(
     }
 
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let ctx = terminal.parser.ctx();
 
     let mut bytes = Vec::new();
 
@@ -100,8 +102,30 @@ pub(super) fn capture_keyboard_input(
             continue;
         }
 
+        //the cursor and editing keys, and the C0 codes of the Esc key, are only
+        //available once the keyboard has been extended; the cursor keys then
+        //send CSI sequences, or C0 codes in the matching mode (p110 and p111)
+        if let Some(mapped) = map_editing_key(
+            event.key_code,
+            ctx.keyboard_extended,
+            ctx.keyboard_cursor_keys_c0,
+        ) {
+            bytes.extend_from_slice(mapped);
+            continue;
+        }
+
         if let Some(text) = &event.text {
-            bytes.extend(text.chars().filter_map(map_character));
+            //the alphabetic keys send uppercase letters until the lowercase
+            //mode is programmed (p110 and p143)
+            bytes.extend(text.chars().filter_map(|character| {
+                let character = if ctx.keyboard_lowercase {
+                    character
+                } else {
+                    character.to_ascii_uppercase()
+                };
+
+                map_character(character)
+            }));
         }
     }
 
@@ -132,7 +156,8 @@ pub(super) fn render_terminal(
     let ctx = terminal.parser.ctx();
     let coverage = coverage_map(ctx);
 
-    for y in 1..=SCREEN_ROWS {
+    //row 0 is the service row, it is drawn like the rest of the screen
+    for y in 0..=SCREEN_ROWS {
         for x in 1..=SCREEN_COLUMNS {
             let index = cell_index(x, y);
             let cell = ctx.grid.cell(x, y);
@@ -180,8 +205,21 @@ pub(super) fn render_terminal(
                 *visible = Visibility::Inherited;
             }
 
-            let show_foreground = owner_cell.content != '\0'
-                && owner_cell.content != ' '
+            //a cell written while a DRCS set was associated is rendered from
+            //the shape downloaded for its character code
+            let shape = if owner_cell.attributes.drcs {
+                let shapes = match owner_cell.attributes.character_set {
+                    CharacterSet::G0 => &ctx.drcs_g0,
+                    CharacterSet::G1 => &ctx.drcs_g1,
+                };
+
+                shapes.shape(owner_cell.content as u8)
+            } else {
+                None
+            };
+
+            let glyph = glyph_cache.glyph_for(&mut images, owner_cell, shape);
+            let show_foreground = glyph.is_some()
                 && (!owner_cell.attributes.blinking || terminal.blink_visible)
                 && (!owner_cell.attributes.mask || !ctx.screen_mask);
 
@@ -197,7 +235,7 @@ pub(super) fn render_terminal(
                 continue;
             }
 
-            if let Some(handle) = glyph_cache.glyph_for(&mut images, owner_cell) {
+            if let Some(handle) = glyph {
                 if let Ok(mut sprite) = sprites.get_mut(foreground_entity) {
                     sprite.image = handle;
                     sprite.color = fg;
@@ -224,9 +262,14 @@ pub(super) fn render_terminal(
     }
 
     if cursor_visible {
+        //the cursor alternates the character and its background with the
+        //complementary colour, it always covers a single position (p99)
+        let cell = ctx.grid.cell(ctx.cursor_x, ctx.cursor_y);
+        let (foreground, _) = palette_for(cell, config.colors);
+
         if let Ok(mut sprite) = sprites.get_mut(cursor_entity) {
             sprite.custom_size = Some(config.cell_size);
-            sprite.color = Color::srgba(1.0, 1.0, 1.0, 0.35);
+            sprite.color = foreground;
         }
         if let Ok(mut transform) = transforms.get_mut(cursor_entity) {
             transform.translation =
@@ -236,26 +279,29 @@ pub(super) fn render_terminal(
 }
 
 fn coverage_map(ctx: &Context) -> Vec<Option<usize>> {
-    let mut coverage = vec![None; (SCREEN_COLUMNS as usize) * (SCREEN_ROWS as usize)];
+    let mut coverage = vec![None; (SCREEN_COLUMNS as usize) * (SCREEN_TOTAL_ROWS as usize)];
 
-    for y in 1..=SCREEN_ROWS {
+    for y in 0..=SCREEN_ROWS {
         for x in 1..=SCREEN_COLUMNS {
             let index = cell_index(x, y);
             let cell = ctx.grid.cell(x, y);
 
             let width = if cell.attributes.double_width { 2 } else { 1 };
-            let height = if cell.attributes.double_height { 2 } else { 1 };
+            //double height and double size are ignored in rows 0 and 1 (p93)
+            let height = if cell.attributes.double_height && y > 1 {
+                2
+            } else {
+                1
+            };
 
             for dx in 0..width {
                 for dy in 0..height {
                     let target_x = x + dx;
-                    let target_y = y.saturating_sub(dy);
+                    let Some(target_y) = y.checked_sub(dy) else {
+                        continue;
+                    };
 
-                    if target_x == 0
-                        || target_x > SCREEN_COLUMNS
-                        || target_y == 0
-                        || target_y > SCREEN_ROWS
-                    {
+                    if target_x == 0 || target_x > SCREEN_COLUMNS || target_y > SCREEN_ROWS {
                         continue;
                     }
 
@@ -266,6 +312,47 @@ fn coverage_map(ctx: &Context) -> Vec<Option<usize>> {
     }
 
     coverage
+}
+
+/// Keys that only answer on an extended keyboard: the four cursor keys, which
+/// send CSI sequences, or the BS, HT, LF and VT codes in the C0 mode, and the
+/// Esc key.
+///
+/// Documented on pages 110 and 111.
+fn map_editing_key(code: KeyCode, extended: bool, cursor_keys_c0: bool) -> Option<&'static [u8]> {
+    if !extended {
+        return None;
+    }
+
+    if code == KeyCode::Escape {
+        return Some(&[0x1B]);
+    }
+
+    let index = if code == KeyCode::ArrowUp {
+        0
+    } else if code == KeyCode::ArrowDown {
+        1
+    } else if code == KeyCode::ArrowRight {
+        2
+    } else if code == KeyCode::ArrowLeft {
+        3
+    } else {
+        return None;
+    };
+
+    const C0: [&[u8]; 4] = [&[0x0B], &[0x0A], &[0x09], &[0x08]];
+    const CSI: [&[u8]; 4] = [
+        &[0x1B, 0x5B, 0x41],
+        &[0x1B, 0x5B, 0x42],
+        &[0x1B, 0x5B, 0x43],
+        &[0x1B, 0x5B, 0x44],
+    ];
+
+    Some(if cursor_keys_c0 {
+        C0[index]
+    } else {
+        CSI[index]
+    })
 }
 
 fn map_character(character: char) -> Option<u8> {
@@ -301,18 +388,8 @@ fn map_named_key(code: KeyCode) -> Option<&'static [u8]> {
         Some(&[0x20])
     } else if code == KeyCode::Tab {
         Some(&keyboard::SUITE)
-    } else if code == KeyCode::Escape {
-        Some(&[0x1B])
     } else if code == KeyCode::Backspace || code == KeyCode::Delete {
         Some(&keyboard::CORRECTION)
-    } else if code == KeyCode::ArrowUp {
-        Some(&[0x0B])
-    } else if code == KeyCode::ArrowDown {
-        Some(&[0x0A])
-    } else if code == KeyCode::ArrowLeft {
-        Some(&[0x08])
-    } else if code == KeyCode::ArrowRight {
-        Some(&[0x09])
     } else if code == KeyCode::F1 {
         Some(&keyboard::ENVOI)
     } else if code == KeyCode::F2 {

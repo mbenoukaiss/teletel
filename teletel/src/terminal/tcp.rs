@@ -2,7 +2,13 @@ use crate::terminal::{Context, Contextualized, ReadableTerminal, ToTerminal, Wri
 use crate::Error;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 use teletel_protocol::parser::{DisplayComponent, Parser};
+
+/// How long a read waits for the terminal to answer before giving up. Without
+/// it, draining the input of a terminal that has nothing to say would block
+/// forever, which the protocol commands do before every request.
+const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// A terminal that communicates over TCP.
 pub struct TcpTerminal {
@@ -24,6 +30,8 @@ impl TcpTerminal {
                 format!("could not connect: {e}"),
             ))
         })?;
+
+        stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
         Ok(Self {
             stream,

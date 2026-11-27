@@ -10,11 +10,34 @@ pub const SO: u8 = 0x0E;
 pub const SI: u8 = 0x0F;
 
 pub mod c0 {
+    /// Padding character, ignored by the screen module wherever it appears,
+    /// including in the middle of a sequence.
+    ///
+    /// Documented on page 98.
+    pub const NUL: u8 = 0x00;
+    /// Surrounds the three identification bytes of the Minitel together with `EOT`.
+    ///
+    /// Documented on page 138.
+    pub const SOH: u8 = 0x01;
+    pub const EOT: u8 = 0x04;
     /// Starts an escaping sequence
     pub const ESC: u8 = 0x1B;
+    /// Introduces the codes emitted by the keyboard module. Sequences of the
+    /// form `SEP X` are filtered out by the screen module.
+    ///
+    /// Documented on page 99.
     pub const SEP: u8 = 0x13;
     /// Activates the G2 character set
     pub const SS2: u8 = 0x19;
+    /// Single shift towards G3, unused by the Minitel: `SS3 X` sequences are
+    /// filtered out by the screen module.
+    ///
+    /// Documented on page 99.
+    pub const SS3: u8 = 0x1D;
+    /// Displayed as the error symbol, a filled block with the current attributes.
+    ///
+    /// Documented on page 99.
+    pub const SUB: u8 = 0x1A;
 }
 
 /// The C1 grid which contains formatting codes like coloring
@@ -103,6 +126,44 @@ pub mod ss2 {
     pub const THREE_QUARTERS: u8 = 0x3E;
 }
 
+/// Downloadable character sets of the Minitel 2, a subset of the CEPT T/TE0601
+/// part 4 standard. Two sets of 94 shapes can be downloaded, G'0 which is
+/// displayed with the attributes of G0 and G'1 with those of G1. Each shape is
+/// an 8 by 10 pixel matrix coded on 14 bytes carrying 6 useful bits each.
+///
+/// Documented in the Minitel 2 specification, chapter 5 paragraph 2.3,
+/// pages 34 to 38.
+pub mod drcs {
+    /// Second byte of every download command, after `US`
+    pub const DOWNLOAD: u8 = 0x23;
+    /// Shape delimiter, introduces each downloaded shape
+    pub const SHAPE_DELIMITER: u8 = 0x30;
+    /// Header selecting the set about to be downloaded:
+    /// `US 2/3 2/0 2/0 2/0 <set> 4/9`
+    pub const HEADER_PADDING: u8 = 0x20;
+    pub const HEADER_G0: u8 = 0x42;
+    pub const HEADER_G1: u8 = 0x43;
+    pub const HEADER_END: u8 = 0x49;
+
+    /// First and last character code a shape can be downloaded to, `SP` and
+    /// `DEL` are not part of a DRCS set
+    pub const FIRST_CODE: u8 = 0x21;
+    pub const LAST_CODE: u8 = 0x7E;
+
+    /// Number of bytes making up a complete shape
+    pub const SHAPE_BYTES: usize = 14;
+    pub const SHAPE_WIDTH: usize = 8;
+    pub const SHAPE_HEIGHT: usize = 10;
+
+    /// Set association sequences, `ESC 2/8 ...` for G0 and `ESC 2/9 ...` for G1
+    pub const ASSOCIATE_G0: u8 = 0x28;
+    pub const ASSOCIATE_G1: u8 = 0x29;
+    /// `ESC 2/8 4/0` goes back to the base alphanumeric set
+    pub const BASE_G0: u8 = 0x40;
+    /// `ESC 2/9 6/3` goes back to the base semi-graphic set
+    pub const BASE_G1: u8 = 0x63;
+}
+
 /// Layout codes for moving the cursor around the screen.
 ///
 /// Documented on page 94 to 97.
@@ -150,6 +211,14 @@ pub mod misc {
     pub const CURSOR_OFF: u8 = 0x14; //p99
 }
 
+/// The Protocole language, which drives everything in the Minitel that is not
+/// the screen itself: working modes, keyboard configuration, routing between
+/// modules, modem and socket.
+///
+/// Commands are introduced by one of three codes depending on how many bytes
+/// follow: `ESC 3/9 X` (PRO1), `ESC 3/A X Y` (PRO2) and `ESC 3/B X Y Z` (PRO3).
+///
+/// Documented in part 2 chapter 6, pages 134 to 146.
 pub mod proto {
     pub const PRO1: u8 = 0x39;
     pub const PRO2: u8 = 0x3A;
@@ -166,18 +235,82 @@ pub mod proto {
     pub const RESP_STATUS: u8 = 0x73;
     pub const REQ_SPEED: u8 = 0x74; //p141
     pub const RESP_SPEED: u8 = 0x75; //p141
-    pub const SCROLL: u8 = 0x43; //p143
-    pub const PROCEDURE: u8 = 0x44; //p143
-    pub const CASE: u8 = 0x45; //p143
+    /// Working modes of the modules, used with `START` and `STOP` (p143)
+    pub const SCROLL: u8 = 0x43;
+    pub const PROCEDURE: u8 = 0x44;
+    pub const LOWERCASE: u8 = 0x45;
+
     pub const STATE_REQUEST: u8 = 0x72; //p143
     pub const STATE_RESPONSE: u8 = 0x73; //p143
     pub const RESET: u8 = 0x7F; //p145
-    pub const SCREEN: u8 = 0x58;
 
-    pub const LOWERCASE: u8 = 0b0000_1000; //p143
-    pub const PCE: u8 = 0b0000_0100; //p143
-    pub const PAGE_MODE: u8 = 0b0000_0010; //p143
-    pub const EIGHTY_COLUMNS: u8 = 0b0000_0001; //p143
+    /// Keyboard working modes, used with `START` and `STOP` and the keyboard
+    /// receiver code (p141)
+    pub const ETEN: u8 = 0x41;
+    pub const C0: u8 = 0x43;
+
+    /// Routing between modules (p134 and p136)
+    pub const ROUTING_ON: u8 = 0x61;
+    pub const ROUTING_OFF: u8 = 0x60;
+
+    /// Acknowledgement broadcasting (p137)
+    pub const NO_BROADCAST: u8 = 0x64;
+    pub const BROADCAST: u8 = 0x65;
+
+    /// Modem commands (p139 and p140)
+    pub const DISCONNECT: u8 = 0x67;
+    pub const CONNECT: u8 = 0x68;
+    pub const RET1: u8 = 0x6C;
+    pub const RET2: u8 = 0x6D;
+    pub const ACRET: u8 = 0x6E;
+    pub const OPPO: u8 = 0x6F;
+
+    /// Terminal status, reporting the physical state of the terminal (p146)
+    pub const REQ_STATUS_TERMINAL: u8 = 0x70;
+    pub const RESP_STATUS_TERMINAL: u8 = 0x71;
+
+    /// Identification of the Minitel, answered by `SOH`, three bytes and `EOT` (p138)
+    pub const ENQROM: u8 = 0x7B;
+
+    /// Screen copy towards a printer on the socket, followed by a charset code (p142)
+    pub const COPY: u8 = 0x7C;
+    pub const COPY_FRENCH: u8 = 0x6A;
+    pub const COPY_AMERICAN: u8 = 0x6B;
+
+    /// Standard and mode switching, each one is a two byte PRO2 command (p144)
+    pub const MIXTE1: [u8; 2] = [0x32, 0x7D];
+    pub const MIXTE2: [u8; 2] = [0x32, 0x7E];
+    pub const TELINFO: [u8; 2] = [0x31, 0x7D];
+
+    /// Sender and receiver code of each module, used by the routing commands.
+    ///
+    /// Documented on page 134.
+    pub mod module {
+        pub const SCREEN_SENDER: u8 = 0x50;
+        pub const KEYBOARD_SENDER: u8 = 0x51;
+        pub const MODEM_SENDER: u8 = 0x52;
+        pub const SOCKET_SENDER: u8 = 0x53;
+        pub const PHONE_SENDER: u8 = 0x54;
+
+        pub const SCREEN_RECEIVER: u8 = 0x58;
+        pub const KEYBOARD_RECEIVER: u8 = 0x59;
+        pub const MODEM_RECEIVER: u8 = 0x5A;
+        pub const SOCKET_RECEIVER: u8 = 0x5B;
+        pub const PHONE_RECEIVER: u8 = 0x5C;
+    }
+
+    /// Kept for the sleep and wake sequences, which address the screen module
+    pub const SCREEN: u8 = module::SCREEN_RECEIVER;
+
+    /// Bits of the "status fonctionnement" byte returned by the Minitel after a
+    /// working mode command. Each bit is set when the mode is active.
+    ///
+    /// Documented on page 143.
+    pub const STATUS_LOWERCASE: u8 = 0b0000_1000;
+    pub const STATUS_PCE: u8 = 0b0000_0100;
+    /// Scrolling mode, the Minitel calls it "rouleau". Clear means page mode.
+    pub const STATUS_SCROLL: u8 = 0b0000_0010;
+    pub const STATUS_EIGHTY_COLUMNS: u8 = 0b0000_0001;
 }
 
 /// Keyboard function key codes. Each function key sends a SEP (0x13)
@@ -208,8 +341,6 @@ pub use proto::*;
 
 pub const SCROLL_DOWN: u8 = 0x0A; //p34
 pub const SCROLL_UP: u8 = 0x0B; //p34
-pub const CURSOR_ON: u8 = 0x11; //p99
-pub const CURSOR_OFF: u8 = 0x14; //p99
 
 /// Repeats a character a given number of times. The count
 /// must be between 1 and 64 or the function will panic.

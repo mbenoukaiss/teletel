@@ -81,6 +81,7 @@ pub(super) enum DebugToggleLabel {
     Cursor,
     Mouse,
     Crt,
+    Colors,
 }
 
 #[derive(Component)]
@@ -103,6 +104,7 @@ pub(super) fn handle_debug_shortcuts(
     mut baud_text: Query<&mut Text2d, With<DebugBaudText>>,
     mut toggle_labels: Query<(&DebugToggleLabel, &mut TextColor)>,
     mut crt_query: Query<&mut CrtMaterial>,
+    mut config: ResMut<EmulatorConfig>,
 ) {
     let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     if ctrl_held {
@@ -127,6 +129,11 @@ pub(super) fn handle_debug_shortcuts(
                 crt.enabled = if crt.enabled > 0.5 { 0.0 } else { 1.0 };
             }
         }
+        if keys.just_pressed(KeyCode::KeyK) {
+            //a real Minitel is monochrome and renders the eight videotex
+            //colours as grey levels, a colour tube shows them as colours (p32)
+            config.colors = !config.colors;
+        }
     }
 
     // always update toggle label colors
@@ -135,10 +142,17 @@ pub(super) fn handle_debug_shortcuts(
 
     let crt_enabled = crt_query.single().map(|c| c.enabled > 0.5).unwrap_or(false);
     for (toggle, mut color) in &mut toggle_labels {
-        let active = if *toggle == DebugToggleLabel::Grid { debug_state.grid_visible }
-        else if *toggle == DebugToggleLabel::Cursor { debug_state.cursor_highlight }
-        else if *toggle == DebugToggleLabel::Crt { crt_enabled }
-        else { debug_state.mouse_highlight };
+        let active = if *toggle == DebugToggleLabel::Grid {
+            debug_state.grid_visible
+        } else if *toggle == DebugToggleLabel::Cursor {
+            debug_state.cursor_highlight
+        } else if *toggle == DebugToggleLabel::Crt {
+            crt_enabled
+        } else if *toggle == DebugToggleLabel::Colors {
+            config.colors
+        } else {
+            debug_state.mouse_highlight
+        };
 
         *color = TextColor(if active { enabled_color } else { disabled_color });
     }
@@ -147,7 +161,7 @@ pub(super) fn handle_debug_shortcuts(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_debug_overlay(
     window: Query<&Window>,
-    camera: Query<(&Camera, &GlobalTransform, &CrtMaterial)>,
+    camera: Query<(&Camera, &GlobalTransform, &CrtMaterial), With<super::TerminalCamera>>,
     config: Res<EmulatorConfig>,
     terminal: Res<TerminalState>,
     debug_state: Res<DebugState>,
@@ -247,9 +261,10 @@ pub(super) fn update_debug_overlay(
     };
 
     let col = ((world.x - left) / config.cell_size.x).floor() as i32 + 1;
-    let row = ((top_edge - world.y) / config.cell_size.y).floor() as i32 + 1;
+    //the first row of the screen is the service row 0
+    let row = ((top_edge - world.y) / config.cell_size.y).floor() as i32;
 
-    if col >= 1 && col <= SCREEN_COLUMNS as i32 && row >= 1 && row <= SCREEN_ROWS as i32 {
+    if col >= 1 && col <= SCREEN_COLUMNS as i32 && row >= 0 && row <= SCREEN_ROWS as i32 {
         let origin = cell_position(&config, col as u8, row as u8);
 
         if let Ok((mut transform, mut vis)) = highlight.single_mut() {

@@ -15,36 +15,84 @@ pub struct GlyphCache {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum GlyphKey {
-    Text(char),
+    Text { character: char, underline: bool },
     SemiGraphic { code: u8, separated: bool },
+    /// shapes downloaded by the server, keyed by their pixels since the same
+    /// code may be redefined at any time
+    Drcs([u8; 10]),
 }
 
 impl GlyphCache {
-    pub fn glyph_for(&mut self, images: &mut Assets<Image>, cell: &Cell) -> Option<Handle<Image>> {
-        if cell.content == '\0' || cell.content == ' ' {
+    /// Image to draw over the background of the given cell, `drcs` holding the
+    /// downloaded shape when the cell was written with an associated DRCS set.
+    pub fn glyph_for(
+        &mut self,
+        images: &mut Assets<Image>,
+        cell: &Cell,
+        drcs: Option<&[u8; 10]>,
+    ) -> Option<Handle<Image>> {
+        let key = if cell.attributes.drcs {
+            //the space and the delete code keep their base meaning even when a
+            //DRCS set is active (Minitel 2, p36)
+            match drcs {
+                Some(shape) if cell.content != ' ' && cell.content != '\u{7f}' => {
+                    GlyphKey::Drcs(*shape)
+                }
+                _ => return self.base_glyph_for(images, cell),
+            }
+        } else {
+            return self.base_glyph_for(images, cell);
+        };
+
+        Some(self.build(images, key))
+    }
+
+    fn base_glyph_for(
+        &mut self,
+        images: &mut Assets<Image>,
+        cell: &Cell,
+    ) -> Option<Handle<Image>> {
+        //an underlined space still shows its line
+        let underlined_space = cell.attributes.underline
+            && cell.attributes.character_set == CharacterSet::G0
+            && cell.content == ' ';
+
+        if (cell.content == '\0' || cell.content == ' ') && !underlined_space {
             return None;
         }
 
         let key = match cell.attributes.character_set {
-            CharacterSet::G0 => GlyphKey::Text(normalize_text_glyph(cell.content)),
+            CharacterSet::G0 => GlyphKey::Text {
+                character: normalize_text_glyph(cell.content),
+                underline: cell.attributes.underline,
+            },
             CharacterSet::G1 => GlyphKey::SemiGraphic {
                 code: cell.content as u8,
                 separated: cell.attributes.underline,
             },
         };
 
+        Some(self.build(images, key))
+    }
+
+    fn build(&mut self, images: &mut Assets<Image>, key: GlyphKey) -> Handle<Image> {
         if let Some(handle) = self.handles.get(&key) {
-            return Some(handle.clone());
+            return handle.clone();
         }
 
         let image = match key {
-            GlyphKey::Text(character) => build_text_glyph(character),
+            GlyphKey::Text {
+                character,
+                underline,
+            } => build_text_glyph(character, underline),
             GlyphKey::SemiGraphic { code, separated } => build_semigraphic_glyph(code, separated),
+            GlyphKey::Drcs(shape) => build_drcs_glyph(&shape),
         };
 
         let handle = images.add(image);
         self.handles.insert(key, handle.clone());
-        Some(handle)
+
+        handle
     }
 }
 
@@ -56,7 +104,7 @@ fn normalize_text_glyph(character: char) -> char {
     }
 }
 
-fn build_text_glyph(character: char) -> Image {
+fn build_text_glyph(character: char, underline: bool) -> Image {
     let bitmap = glyph_bitmap(character)
         .or_else(|| glyph_bitmap('?'))
         .unwrap_or([0; 8]);
@@ -72,14 +120,63 @@ fn build_text_glyph(character: char) -> Image {
         }
     }
 
+    //the lining attribute underlines the character in alphanumeric mode (p91)
+    if underline {
+        for x in 0..GLYPH_WIDTH {
+            set_pixel(
+                &mut pixels,
+                GLYPH_WIDTH,
+                x,
+                GLYPH_HEIGHT - 1,
+                [255, 255, 255, 255],
+            );
+        }
+    }
+
     new_image(pixels)
 }
 
+/// Characters of the G2 set that font8x8 does not provide, drawn as eight rows
+/// of eight pixels with the least significant bit on the left, like font8x8.
+///
+/// The table of the G2 set is on pages 103 and 104.
+fn g2_bitmap(character: char) -> Option<[u8; 8]> {
+    let bitmap = match character {
+        '\u{2190}' => [0x00, 0x10, 0x20, 0x7F, 0x20, 0x10, 0x00, 0x00],
+        '\u{2192}' => [0x00, 0x08, 0x04, 0x7F, 0x04, 0x08, 0x00, 0x00],
+        '\u{2191}' => [0x08, 0x1C, 0x2A, 0x08, 0x08, 0x08, 0x08, 0x00],
+        '\u{2193}' => [0x08, 0x08, 0x08, 0x08, 0x2A, 0x1C, 0x08, 0x00],
+        'Œ' => [0x7E, 0x09, 0x09, 0x7F, 0x09, 0x09, 0x79, 0x00],
+        'œ' => [0x00, 0x00, 0x36, 0x49, 0x4F, 0x49, 0x36, 0x00],
+        _ => return None,
+    };
+
+    Some(bitmap)
+}
+
 fn glyph_bitmap(character: char) -> Option<[u8; 8]> {
-    BASIC_FONTS
-        .get(character)
+    g2_bitmap(character)
+        .or_else(|| BASIC_FONTS.get(character))
         .or_else(|| font8x8::LATIN_FONTS.get(character))
         .or_else(|| font8x8::MISC_FONTS.get(character))
+}
+
+/// Draws a downloaded shape, ten rows of eight pixels with the most
+/// significant bit on the left.
+///
+/// Documented in the Minitel 2 specification, page 36.
+fn build_drcs_glyph(shape: &[u8; GLYPH_HEIGHT]) -> Image {
+    let mut pixels = vec![0; GLYPH_WIDTH * GLYPH_HEIGHT * 4];
+
+    for (y, row) in shape.iter().enumerate() {
+        for x in 0..GLYPH_WIDTH {
+            if row >> (GLYPH_WIDTH - 1 - x) & 1 == 1 {
+                set_pixel(&mut pixels, GLYPH_WIDTH, x, y, [255, 255, 255, 255]);
+            }
+        }
+    }
+
+    new_image(pixels)
 }
 
 fn build_semigraphic_glyph(code: u8, separated: bool) -> Image {

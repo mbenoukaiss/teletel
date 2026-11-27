@@ -8,7 +8,8 @@ thiserror = { workspace = true }
 
 [features]
 default = []
-minitel1b = []
+# Gates the codes that only exist on a Minitel 2, the parser itself always
+# understands every documented sequence since a terminal has to accept what it
+# is sent.
 minitel2 = []
-colors = []
 strict = []

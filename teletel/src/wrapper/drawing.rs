@@ -46,8 +46,8 @@ impl VLine {
 
 impl ToTerminal for VLine {
     fn to_terminal(&self, term: &mut dyn WriteableTerminal) -> Result<(), Error> {
-        if self.0 > 22 {
-            return Err(Error::InvalidArgument(format!("VLine height {} exceeds maximum of 22", self.0)));
+        if self.0 > 24 {
+            return Err(Error::InvalidArgument(format!("VLine height {} exceeds maximum of 24", self.0)));
         }
 
         let mut character = 0x00;
@@ -181,17 +181,17 @@ pub struct FilledRectangle(pub u8, pub u8);
 
 impl ToTerminal for FilledRectangle {
     fn to_terminal(&self, term: &mut dyn WriteableTerminal) -> Result<(), Error> {
-        if self.0 > 40 {
-            return Err(Error::InvalidArgument(format!("FilledRectangle width {} exceeds maximum of 40", self.0)));
+        if self.0 < 1 || self.0 > 40 {
+            return Err(Error::InvalidArgument(format!("FilledRectangle width {} is out of range 1..=40", self.0)));
         }
-        if self.1 > 23 {
-            return Err(Error::InvalidArgument(format!("FilledRectangle height {} exceeds maximum of 23", self.1)));
+        if self.1 < 1 || self.1 > 24 {
+            return Err(Error::InvalidArgument(format!("FilledRectangle height {} is out of range 1..=24", self.1)));
         }
 
         SO.to_terminal(term)?;
         Repeat(sg!(111111), self.0).to_terminal(term)?;
 
-        for _ in 0..self.1 - 2 {
+        for _ in 0..self.1 - 1 {
             MoveCursor(Direction::Down, 1).to_terminal(term)?;
             MoveCursor(Direction::Left, self.0).to_terminal(term)?;
             Repeat(sg!(111111), self.0).to_terminal(term)?;

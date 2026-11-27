@@ -57,26 +57,44 @@ impl FullscreenMaterial for CrtMaterial {
 /// Recomputes the UV bounds of the terminal screen area each frame so that the
 /// CRT effect adapts if the window is resized.
 pub(super) fn update_crt_screen_bounds(
-    mut query: Query<(&mut CrtMaterial, &Transform, &Projection)>,
+    mut query: Query<(&mut CrtMaterial, &Transform, &Projection, &Camera)>,
     windows: Query<&Window>,
     config: Res<EmulatorConfig>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
-    let Ok((mut crt, transform, projection)) = query.single_mut() else {
+    let Ok((mut crt, transform, projection, camera)) = query.single_mut() else {
         return;
     };
     let Projection::Orthographic(ortho) = projection else {
         return;
     };
-    let ScalingMode::FixedVertical { viewport_height } = ortho.scaling_mode else {
+    let ScalingMode::AutoMin {
+        min_width,
+        min_height,
+    } = ortho.scaling_mode
+    else {
         return;
     };
 
-    let aspect = window.width() / window.height();
-    let visible_width = viewport_height * aspect;
-    let visible_height = viewport_height;
+    //the camera only covers the part of the window the panel leaves it
+    let viewport = match &camera.viewport {
+        Some(viewport) => viewport.physical_size.as_vec2(),
+        None => Vec2::new(window.physical_width() as f32, window.physical_height() as f32),
+    };
+
+    if viewport.x <= 0.0 || viewport.y <= 0.0 {
+        return;
+    }
+
+    //AutoMin keeps both minimums and grows whichever axis has room to spare
+    let aspect = viewport.x / viewport.y;
+    let (visible_width, visible_height) = if aspect >= min_width / min_height {
+        (min_height * aspect, min_height)
+    } else {
+        (min_width, min_width / aspect)
+    };
 
     let cam_x = transform.translation.x;
     let cam_y = transform.translation.y;
