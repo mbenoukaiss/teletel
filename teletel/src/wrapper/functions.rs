@@ -797,6 +797,53 @@ mod tests {
 
     #[cfg(not(feature = "minitel1b"))]
     #[test]
+    fn test_drcs_shape_is_the_one_displayed() {
+        //the path a terminal takes to draw a cell: the code written on screen
+        //has to name the shape that was downloaded for it, with none of the
+        //remapping the base semi-graphic table needs
+        const HEART: [u8; 10] = [
+            0b0110_0110,
+            0b1111_1111,
+            0b1111_1111,
+            0b1111_1111,
+            0b0111_1110,
+            0b0011_1100,
+            0b0001_1000,
+            0,
+            0,
+            0,
+        ];
+
+        let mut buffer = Buffer::new();
+        buffer
+            .send(DownloadDrcs {
+                set: DrcsSet::G1,
+                first_code: 0x40,
+                shapes: [HEART],
+            })
+            .unwrap();
+        buffer
+            .send(AssociateCharacterSet {
+                set: CharacterSet::G1,
+                drcs: true,
+            })
+            .unwrap();
+        buffer.send(SemiGraphic(Repeat(0x40u8, 2))).unwrap();
+
+        for column in 1..=2 {
+            let cell = buffer.ctx().grid.cell(column, 1);
+
+            assert!(cell.attributes.drcs, "column {column}");
+            assert_eq!(
+                buffer.ctx().drcs_g1.shape(cell.content as u8),
+                Some(&HEART),
+                "column {column}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "minitel1b"))]
+    #[test]
     fn test_download_drcs_header_and_bytes() {
         let mut data = RawBuffer::new();
         DownloadDrcs {

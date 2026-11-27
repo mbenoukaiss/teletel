@@ -441,12 +441,16 @@ impl Parsable for SemiGraphicCharacter {
             err!("Invalid semi-graphic character {:#04X}", byte);
         }
 
-        if byte == 0x7F {
-            byte = 0x5F; //p98
-        } else if (0x40..=0x5E).contains(&byte) {
-            //characters from 0x40 to 0x5E are not documented and are left empty in
-            //the table p101, but they correspond to characters from 0x60 to 0x7E
-            byte += 0x20;
+        //with a downloaded set associated the byte names one of its shapes,
+        //the mosaic table does not apply to it (Minitel 2, p36)
+        if !ctx.drcs_g1_associated {
+            if byte == 0x7F {
+                byte = 0x5F; //p98
+            } else if (0x40..=0x5E).contains(&byte) {
+                //characters from 0x40 to 0x5E are not documented and are left empty in
+                //the table p101, but they correspond to characters from 0x60 to 0x7E
+                byte += 0x20;
+            }
         }
 
         Ok(SemiGraphicCharacter(byte))
@@ -3846,6 +3850,8 @@ mod tests {
         assert_eq!(parser.consume(SO), Ok(()));
         assert_eq!(parser.consume(0x53), Ok(()));
         assert!(parser.ctx.grid.cell(1, 1).attributes.drcs);
+        //the code names the shape, it is not remapped the way a mosaic is
+        assert_eq!(parser.ctx.grid.cell(1, 1).content as u8, 0x53);
 
         //ESC 2/9 6/3 goes back to the base semi-graphic set
         for byte in [ESC, 0x29, 0x63] {
@@ -3855,6 +3861,8 @@ mod tests {
         assert!(!parser.ctx.drcs_g1_associated);
         assert_eq!(parser.consume(0x53), Ok(()));
         assert!(!parser.ctx.grid.cell(2, 1).attributes.drcs);
+        //back on the mosaics the undocumented codes map onto 6/0 to 7/E (p101)
+        assert_eq!(parser.ctx.grid.cell(2, 1).content as u8, 0x73);
 
         //and ESC 2/8 2/0 4/2 does the same for G0
         for byte in [ESC, 0x28, 0x20, 0x42] {
