@@ -47,6 +47,18 @@ impl GlyphCache {
         Some(self.build(images, key))
     }
 
+    /// Image of a plain character, for what the terminal draws itself rather
+    /// than decodes from the stream
+    pub fn plain_glyph(&mut self, images: &mut Assets<Image>, character: char) -> Handle<Image> {
+        self.build(
+            images,
+            GlyphKey::Text {
+                character,
+                underline: false,
+            },
+        )
+    }
+
     fn base_glyph_for(
         &mut self,
         images: &mut Assets<Image>,

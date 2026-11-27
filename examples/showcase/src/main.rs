@@ -157,10 +157,14 @@ fn show(term: &mut dyn WriteableTerminal, page: usize) -> Result<(), TeletelErro
     let (title, draw) = PAGES[page];
 
     //the service row sits above the page: it never scrolls and FF does not
-    //clear it either, so whatever ran before is still there (p33 and p95)
-    let indicator = format!("{}/{} ", page + 1, PAGES.len());
+    //clear it either, so whatever ran before is still there (p33 and p95).
+    //Only its first 36 columns are ours, the terminal keeps the rest for the
+    //state it shows itself (p32)
+    const NETWORK_ZONE_WIDTH: usize = 36;
+
+    let indicator = format!("{}/{}", page + 1, PAGES.len());
     let mut header = format!(" {title}");
-    while header.chars().count() + indicator.chars().count() < 40 {
+    while header.chars().count() + indicator.chars().count() < NETWORK_ZONE_WIDTH {
         header.push(' ');
     }
     header.push_str(&indicator);

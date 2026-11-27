@@ -12,6 +12,7 @@ use super::{
     BACKGROUND_Z, CURSOR_Z, FOREGROUND_Z,
 };
 
+
 pub(super) fn pump_transport_input(
     mut commands: Commands,
     time: Res<Time>,
@@ -165,9 +166,28 @@ pub(super) fn advance_blink_phase(time: Res<Time>, mut terminal: ResMut<Terminal
     }
 }
 
+/// First column of the zone of the service row the terminal keeps for its own
+/// state, which the network cannot write in (p32)
+const SERVICE_ZONE_FIRST_COLUMN: u8 = 37;
+
+/// What the terminal shows in that column of the service row: the inhibited
+/// socket, a running screen copy, and the local or connected state.
+///
+/// Documented on page 32, the power-on state on page 88.
+fn service_indicator(column: u8, connected: bool, socket_blocked: bool) -> Option<char> {
+    if column == 37 && socket_blocked {
+        Some('I')
+    } else if column == 39 {
+        Some(if connected { 'C' } else { 'F' })
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_terminal(
     terminal: Res<TerminalState>,
+    transport: Res<TransportResource>,
     config: Res<EmulatorConfig>,
     entities: Res<TerminalEntities>,
     mut glyph_cache: ResMut<GlyphCache>,
@@ -178,6 +198,8 @@ pub(super) fn render_terminal(
 ) {
     let ctx = terminal.parser.ctx();
     let coverage = coverage_map(ctx);
+    let connected = transport.is_connected();
+    let socket_blocked = ctx.routing.is_blocked(Module::Socket);
 
     //row 0 is the service row, it is drawn like the rest of the screen
     for y in 0..=SCREEN_ROWS {
@@ -209,7 +231,23 @@ pub(super) fn render_terminal(
             }
 
             let owner_cell = cell;
-            let (fg, bg) = palette_for(owner_cell, config.colors);
+            //the last columns of the service row belong to the terminal, what
+            //the stream puts there is not shown (p32)
+            let service_zone = y == 0 && x >= SERVICE_ZONE_FIRST_COLUMN;
+            let indicator = service_zone
+                .then(|| service_indicator(x, connected, socket_blocked))
+                .flatten();
+
+            let (fg, bg) = if service_zone {
+                //the indicators are drawn in inverse video
+                match indicator {
+                    Some(_) => (Color::BLACK, Color::WHITE),
+                    None => (Color::WHITE, Color::BLACK),
+                }
+            } else {
+                palette_for(owner_cell, config.colors)
+            };
+
             let width = if owner_cell.attributes.double_width { 2.0 } else { 1.0 };
             let height = if owner_cell.attributes.double_height { 2.0 } else { 1.0 };
             let position = cell_position(&config, x, y);
@@ -241,10 +279,16 @@ pub(super) fn render_terminal(
                 None
             };
 
-            let glyph = glyph_cache.glyph_for(&mut images, owner_cell, shape);
+            let glyph = match indicator {
+                Some(character) => Some(glyph_cache.plain_glyph(&mut images, character)),
+                None if service_zone => None,
+                None => glyph_cache.glyph_for(&mut images, owner_cell, shape),
+            };
+
             let show_foreground = glyph.is_some()
-                && (!owner_cell.attributes.blinking || terminal.blink_visible)
-                && (!owner_cell.attributes.mask || !ctx.screen_mask);
+                && (service_zone
+                    || ((!owner_cell.attributes.blinking || terminal.blink_visible)
+                        && (!owner_cell.attributes.mask || !ctx.screen_mask)));
 
             if let Ok(mut visible) = visibility.get_mut(foreground_entity) {
                 *visible = if show_foreground {
@@ -433,5 +477,36 @@ fn map_named_key(code: KeyCode) -> Option<&'static [u8]> {
         Some(&keyboard::CORRECTION)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_shows_its_state_in_the_service_row() {
+        //"un F en fond inverse apparait sur la rangee 00 colonne 39" at power
+        //on, which becomes a C once connected (p32 and p88)
+        assert_eq!(service_indicator(39, false, false), Some('F'));
+        assert_eq!(service_indicator(39, true, false), Some('C'));
+
+        //the inhibited socket sits next to it, the rest of the zone is empty
+        assert_eq!(service_indicator(37, false, true), Some('I'));
+        assert_eq!(service_indicator(37, false, false), None);
+        assert_eq!(service_indicator(38, true, true), None);
+        assert_eq!(service_indicator(40, true, true), None);
+    }
+
+    #[test]
+    fn the_indicators_sit_outside_the_zone_the_network_writes_in() {
+        //zone 1 runs to column 36 and carries what the server sends (p32)
+        for column in 1..SERVICE_ZONE_FIRST_COLUMN {
+            assert_eq!(
+                service_indicator(column, true, true),
+                None,
+                "column {column} is the network's"
+            );
+        }
     }
 }
