@@ -78,13 +78,18 @@ pub(super) fn update_crt_screen_bounds(
         return;
     };
 
-    //the camera only covers the part of the window the panel leaves it
-    let viewport = match &camera.viewport {
-        Some(viewport) => viewport.physical_size.as_vec2(),
-        None => Vec2::new(window.physical_width() as f32, window.physical_height() as f32),
+    //the pass draws over the whole window texture, while the camera only
+    //covers the part of it the panel leaves free
+    let target = Vec2::new(window.physical_width() as f32, window.physical_height() as f32);
+    let (viewport_position, viewport) = match &camera.viewport {
+        Some(viewport) => (
+            viewport.physical_position.as_vec2(),
+            viewport.physical_size.as_vec2(),
+        ),
+        None => (Vec2::ZERO, target),
     };
 
-    if viewport.x <= 0.0 || viewport.y <= 0.0 {
+    if viewport.x <= 0.0 || viewport.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
         return;
     }
 
@@ -96,25 +101,53 @@ pub(super) fn update_crt_screen_bounds(
         (min_width, min_width / aspect)
     };
 
-    let cam_x = transform.translation.x;
-    let cam_y = transform.translation.y;
+    let visible_width = visible_width * ortho.scale;
+    let visible_height = visible_height * ortho.scale;
 
-    let world_left = cam_x - visible_width / 2.0;
-    let world_top = cam_y + visible_height / 2.0;
-
-    let screen_size = config.screen_size();
-    let (screen_left, screen_right, screen_top, screen_bottom) = crt_world_bounds(&screen_size);
-
-    let bounds = Vec4::new(
-        (screen_left - world_left) / visible_width,
-        (world_top - screen_top) / visible_height,
-        (screen_right - world_left) / visible_width,
-        (world_top - screen_bottom) / visible_height,
+    let bounds = screen_bounds_uv(
+        transform.translation.truncate(),
+        Vec2::new(visible_width, visible_height),
+        viewport_position,
+        viewport,
+        target,
+        &config.screen_size(),
     );
 
     if crt.screen_bounds != bounds {
         crt.screen_bounds = bounds;
     }
+}
+
+/// UV rect the terminal covers in the window texture the effect draws over.
+///
+/// The pass runs over the whole window, not over the camera viewport, so the
+/// rect goes from world units to a share of the viewport and from there to a
+/// share of the window.
+fn screen_bounds_uv(
+    camera_center: Vec2,
+    visible: Vec2,
+    viewport_position: Vec2,
+    viewport: Vec2,
+    target: Vec2,
+    screen_size: &Vec2,
+) -> Vec4 {
+    let world_left = camera_center.x - visible.x / 2.0;
+    let world_top = camera_center.y + visible.y / 2.0;
+    let (screen_left, screen_right, screen_top, screen_bottom) = crt_world_bounds(screen_size);
+
+    let to_uv = |world_x: f32, world_y: f32| {
+        let inside_viewport = Vec2::new(
+            (world_x - world_left) / visible.x,
+            (world_top - world_y) / visible.y,
+        );
+
+        (viewport_position + inside_viewport * viewport) / target
+    };
+
+    let min = to_uv(screen_left, screen_top);
+    let max = to_uv(screen_right, screen_bottom);
+
+    Vec4::new(min.x, min.y, max.x, max.y)
 }
 
 /// Small margin so boundary sprites (grid lines at terminal edges) fall inside
@@ -130,4 +163,81 @@ pub(super) fn crt_world_bounds(screen_size: &Vec2) -> (f32, f32, f32, f32) {
         screen_size.y / 2.0 + CRT_MARGIN,
         -screen_size.y / 2.0 - CRT_MARGIN,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    //a window of 1000 by 600 whose right 400 pixels are taken by the panel
+    const TARGET: Vec2 = Vec2::new(1000.0, 600.0);
+    const VIEWPORT: Vec2 = Vec2::new(600.0, 600.0);
+    const SCREEN: Vec2 = Vec2::new(400.0, 300.0);
+
+    /// What `ScalingMode::AutoMin` shows in a viewport of that shape
+    fn auto_min(minimum: Vec2, viewport: Vec2) -> Vec2 {
+        let aspect = viewport.x / viewport.y;
+
+        if aspect >= minimum.x / minimum.y {
+            Vec2::new(minimum.y * aspect, minimum.y)
+        } else {
+            Vec2::new(minimum.x, minimum.x / aspect)
+        }
+    }
+
+    fn bounds(visible: Vec2) -> Vec4 {
+        screen_bounds_uv(Vec2::ZERO, visible, Vec2::ZERO, VIEWPORT, TARGET, &SCREEN)
+    }
+
+    #[test]
+    fn bounds_stay_inside_the_viewport_not_the_window() {
+        //the screen fills the viewport exactly, so it covers the first 60% of
+        //the window and nothing of the strip the panel occupies
+        let uv = bounds(Vec2::new(400.0, 400.0));
+        let expected_margin = CRT_MARGIN / 400.0 * (VIEWPORT.x / TARGET.x);
+
+        assert!((uv.x + expected_margin).abs() < 1e-5, "left was {}", uv.x);
+        assert!(
+            (uv.z - (0.6 + expected_margin)).abs() < 1e-5,
+            "right was {}",
+            uv.z
+        );
+    }
+
+    #[test]
+    fn a_screen_smaller_than_the_viewport_is_centred_in_it() {
+        let uv = bounds(Vec2::new(800.0, 800.0));
+        let centre = (uv.x + uv.z) / 2.0;
+
+        //centred in the viewport, which is itself the left 60% of the window
+        assert!((centre - 0.3).abs() < 1e-5, "centre was {centre}");
+        assert!(uv.z < 0.6, "the screen spilled into the panel: {}", uv.z);
+    }
+
+    #[test]
+    fn the_panel_strip_never_falls_inside_the_bounds() {
+        //whatever the window, the right hand strip is left untouched
+        for width in [700.0_f32, 1000.0, 1600.0] {
+            let target = Vec2::new(width, 600.0);
+            let viewport = Vec2::new(width - 200.0, 600.0);
+            let uv = screen_bounds_uv(
+                Vec2::ZERO,
+                auto_min(Vec2::splat(400.0), viewport),
+                Vec2::ZERO,
+                viewport,
+                target,
+                &SCREEN,
+            );
+
+            //the rect may only pass the viewport by the margin it is grown by
+            let visible = auto_min(Vec2::splat(400.0), viewport);
+            let allowance = CRT_MARGIN / visible.x * viewport.x / target.x;
+
+            assert!(
+                uv.z <= viewport.x / target.x + allowance + 1e-5,
+                "bounds reached the panel at width {width}: {}",
+                uv.z
+            );
+        }
+    }
 }
