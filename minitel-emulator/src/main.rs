@@ -1,5 +1,6 @@
 mod config;
 mod glyphs;
+mod icon;
 mod render;
 mod transport;
 
@@ -31,5 +32,6 @@ fn main() {
                 .set(ImagePlugin::default_nearest()),
         )
         .add_plugins(EmulatorPlugin)
+        .add_systems(Startup, icon::set_window_icon)
         .run();
 }

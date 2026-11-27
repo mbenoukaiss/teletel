@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 bevy = { version = "0.18.1", features = ["wav"] }
 font8x8 = "0.3.1"
+image = { version = "0.25.5", default-features = false, features = ["png"] }
+winit = "0.30.9"
 teletel-protocol = { path = "../teletel-protocol", features = ["minitel2"] }
 
 # Workaround for objc2-foundation 0.2.2 panic on macOS 26 (Tahoe).
