@@ -156,15 +156,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn show(term: &mut dyn WriteableTerminal, page: usize) -> Result<(), TeletelError> {
     let (title, draw) = PAGES[page];
 
+    //the service row sits above the page: it never scrolls and FF does not
+    //clear it either, so whatever ran before is still there (p33 and p95)
+    let indicator = format!("{}/{} ", page + 1, PAGES.len());
+    let mut header = format!(" {title}");
+    while header.chars().count() + indicator.chars().count() < 40 {
+        header.push(' ');
+    }
+    header.push_str(&indicator);
+
     send!(term, [
         ScreenMasking::Off,
         CursorOff,
         Clear,
-        //the service row sits above the page and never scrolls (p33)
         SetCursor(1, 0),
-        Inverted(format!(" {title}")),
-        SetCursor(32, 0),
-        format!("{}/{}", page + 1, PAGES.len()),
+        Inverted(header),
     ])?;
 
     draw(term)?;
